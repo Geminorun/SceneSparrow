@@ -2058,6 +2058,15 @@ pub struct MarkdownAnnotations {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", deny_unknown_fields)]
 pub enum MarkdownAnnotationAction {
+    #[serde(rename = "lockBlocks")]
+    LockBlocks {
+        #[serde(rename = "revision")]
+        revision: String,
+        #[serde(rename = "ranges")]
+        ranges: Vec<MarkdownRange>,
+        #[serde(rename = "locked")]
+        locked: bool,
+    },
     #[serde(rename = "lock")]
     Lock {
         #[serde(rename = "revision")]

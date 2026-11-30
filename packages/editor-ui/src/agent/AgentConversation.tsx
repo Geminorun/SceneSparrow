@@ -126,6 +126,7 @@ export function AgentConversation({
   const session = useRef<AgentSession | null>(null),
     stream = useRef<AbortController | null>(null),
     currentTurn = useRef<Turn | null>(null);
+  const composerComposing = useRef(false);
   const sendIntent = useRef<{ key: string; dispatched: boolean } | null>(null);
   const transcript = useRef<HTMLDivElement>(null),
     follow = useRef(true),
@@ -358,7 +359,15 @@ export function AgentConversation({
     return created;
   }
   async function send(retry?: Turn) {
-    if (running.current || !client || !engine?.available || !model) return;
+    if (
+      running.current ||
+      !client ||
+      !engine?.available ||
+      !model ||
+      (!composition.composing &&
+        !(retry?.instruction ?? textRef.current).trim())
+    )
+      return;
     running.current = true;
     setBusy(true);
     const identity = generation.current,
@@ -1065,25 +1074,31 @@ export function AgentConversation({
             textRef.current = event.target.value;
             setText(event.target.value);
           }}
-          onCompositionStart={() =>
-            composition.composition("agent-composer", true)
-          }
-          onCompositionEnd={() =>
-            composition.composition("agent-composer", false)
-          }
+          onCompositionStart={() => {
+            composerComposing.current = true;
+            composition.composition("agent-composer", true);
+          }}
+          onCompositionEnd={() => {
+            composerComposing.current = false;
+            composition.composition("agent-composer", false);
+          }}
           onBlur={() =>
-            composition.blur("agent-composer", () =>
-              composition.composition("agent-composer", false),
-            )
+            composition.blur("agent-composer", () => {
+              composerComposing.current = false;
+              composition.composition("agent-composer", false);
+            })
           }
           onKeyDown={(event) => {
             if (
               event.key === "Enter" &&
-              (event.ctrlKey || event.metaKey) &&
-              !event.nativeEvent.isComposing
+              (!event.shiftKey || event.ctrlKey || event.metaKey) &&
+              !event.altKey &&
+              !event.nativeEvent.isComposing &&
+              !composerComposing.current &&
+              event.nativeEvent.keyCode !== 229
             ) {
               event.preventDefault();
-              void send();
+              if (!event.repeat) void send();
             }
           }}
         />

@@ -3691,6 +3691,20 @@
         {
           "type": "object",
           "additionalProperties": false,
+          "required": ["action", "revision", "ranges", "locked"],
+          "properties": {
+            "action": { "type": "string", "enum": ["lockBlocks"] },
+            "revision": { "type": "string" },
+            "ranges": {
+              "type": "array",
+              "items": { "$ref": "#/definitions/MarkdownRange" }
+            },
+            "locked": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
           "required": ["action", "revision", "ranges"],
           "properties": {
             "action": {

@@ -731,3 +731,55 @@ test("AWR-AC09 cancelled and unavailable research remain retryable with the capt
   await page.getByRole("button", { name: "Stop", exact: true }).click();
   state.release();
 });
+
+test("MAI-AC04: keyboard send shares guarded flow and preserves IME, newline and newer drafts", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  await page.goto("/");
+  const input = composer(page);
+  await expect(input).toBeVisible();
+  await input.press("Enter");
+  await input.fill("First line");
+  await input.press("Shift+Enter");
+  await input.pressSequentially("Second line");
+  expect(state.submitted).toHaveLength(0);
+  await input.dispatchEvent("compositionstart");
+  await input.dispatchEvent("keydown", {
+    key: "Enter",
+    keyCode: 229,
+    isComposing: false,
+  });
+  await input.dispatchEvent("compositionend");
+  await input.dispatchEvent("keydown", { key: "Enter", repeat: true });
+  expect(state.submitted).toHaveLength(0);
+  await input.press("Enter");
+  await expect.poll(() => state.submitted.length).toBe(1);
+  expect(state.submitted[0]!.instruction).toBe("First line\nSecond line");
+  await expect(
+    page.getByRole("button", { name: "Send", exact: true }),
+  ).toBeVisible();
+  await input.fill("Wait in the original project");
+  await input.press("ControlOrMeta+Enter");
+  await expect.poll(state.waiting).toBe(true);
+  await input.fill("Newer unsent draft 中文");
+  await input.press("Enter");
+  expect(state.submitted).toHaveLength(2);
+  state.release();
+  await expect(
+    page.getByRole("button", { name: "Send", exact: true }),
+  ).toBeVisible();
+  await expect(input).toHaveValue("Newer unsent draft 中文");
+  await page.route("**/api/v1/agent/catalog", (route) =>
+    route.fulfill({
+      json: [{ id: "codex", label: "Codex", available: false, models: [] }],
+    }),
+  );
+  await page.reload();
+  await input.fill("Unavailable model must not send");
+  await input.press("Enter");
+  await expect(
+    page.getByRole("button", { name: "Send", exact: true }),
+  ).toBeDisabled();
+  expect(state.submitted).toHaveLength(2);
+});

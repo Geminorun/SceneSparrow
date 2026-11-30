@@ -3099,3 +3099,32 @@ body > .notifications {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.markdown-selected-block {
+  outline: 2px solid var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.markdown-block-selection-summary {
+  position: sticky;
+  bottom: 8px;
+  display: flex;
+  gap: 12px;
+  justify-content: center;
+  align-items: center;
+  padding: 6px;
+  background: var(--paper);
+}
+.markdown-block-menu {
+  position: fixed;
+  z-index: 36;
+  display: grid;
+  gap: 4px;
+  width: 232px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--paper);
+  box-shadow: 0 3px 12px #00000012;
+}
+.markdown-block-menu button {
+  text-align: start;
+}

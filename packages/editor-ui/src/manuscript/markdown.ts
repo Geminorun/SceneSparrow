@@ -94,19 +94,20 @@ export function parseMarkdown(source: string): NewBlock[] {
     if (depth > 3 || (node.ordered && node.start !== 1))
       throw new UnsupportedMarkdown();
     return node.children.flatMap((item) => {
+      const lead =
+        item.children[0]?.type === "paragraph" ? item.children[0] : undefined;
       if (
         item.checked != null ||
-        item.children[0]?.type !== "paragraph" ||
-        item.children.slice(1).some((child) => child.type !== "list")
+        item.children.slice(lead ? 1 : 0).some((child) => child.type !== "list")
       )
         throw new UnsupportedMarkdown();
       return [
         block(
           "list_item",
           { listKind: node.ordered ? "ordered" : "bullet", depth },
-          readInline(item.children[0].children, source),
+          readInline(lead?.children ?? [], source),
         ),
-        ...item.children.slice(1).flatMap((child) => {
+        ...item.children.slice(lead ? 1 : 0).flatMap((child) => {
           if (child.type !== "list") throw new UnsupportedMarkdown();
           return list(child, depth + 1);
         }),
