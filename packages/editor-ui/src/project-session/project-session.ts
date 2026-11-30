@@ -1030,10 +1030,12 @@ export class ProjectSession {
       const bodySaved = await this.enqueue(async () => {
         if (!(await this.drain(false, this.backgroundBodyGeneration)))
           return false;
-        // Only a local history boundary closes a typing group; a timer alone does not.
+        // An idle boundary during the write can still leave edits in the acknowledged group.
+        const acknowledged = this.acknowledgedGroup?.groupId;
         if (
-          this.acknowledgedGroup &&
-          this.acknowledgedGroup.groupId !== this.group
+          acknowledged &&
+          acknowledged !== this.group &&
+          !this.segments.some((segment) => segment.group === acknowledged)
         )
           return this.closeGroup();
         return true;

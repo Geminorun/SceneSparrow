@@ -684,7 +684,11 @@ test("continuous typing spans saved batches while selection and idle create new 
     await page.clock.fastForward(500);
     if ((n + 1) % 120 === 0)
       await expect
-        .poll(() => groups.length)
+        .poll(async () => {
+          // Let a due save run even if input or a receipt rearmed it at this tick.
+          await page.clock.runFor(1);
+          return groups.length;
+        })
         .toBeGreaterThanOrEqual((n + 1) / 120);
   }
   await delayedSave();

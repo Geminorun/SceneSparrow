@@ -428,6 +428,48 @@ test("continuous typing across maximum-dirty saved batches uses one group until 
   save.dispose();
   context.mock.timers.reset();
 });
+test("idle during an in-flight autosave keeps the unsaved typing in its original group", async (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10000 });
+  const prefs = new ApplicationPreferencesStore(() => undefined);
+  prefs.update({ saveDelaySeconds: 5 });
+  const { save, client, calls } = setup(prefs);
+  let release;
+  client.executeManuscript = async (command) => {
+    calls.push(command);
+    if (calls.length === 1)
+      return new Promise((resolve) => {
+        release = () => resolve(receipt(command));
+      });
+    return receipt(command);
+  };
+  try {
+    for (let n = 0; n < 120; n++) {
+      save.update(local(save, `typing ${n}`));
+      context.mock.timers.tick(500);
+    }
+    await settle();
+    const [first] = calls;
+    assert.equal(first.type, "ApplyDocumentEdit");
+    save.update(local(save, "final keystroke before idle"));
+    context.mock.timers.tick(800);
+    release();
+    await settle();
+
+    context.mock.timers.tick(4200);
+    for (let n = 0; n < 5; n++) await settle();
+    assert.deepEqual(
+      calls.map((command) => command.type),
+      ["ApplyDocumentEdit", "ApplyDocumentEdit", "CloseEditGroup"],
+    );
+    const [, second, close] = calls;
+    assert.equal(second.payload.group.groupId, first.payload.group.groupId);
+    assert.equal(second.payload.group.groupSequence, 2);
+    assert.equal(close.payload.groupId, first.payload.group.groupId);
+    assert.equal(save.status, "saved");
+  } finally {
+    save.dispose();
+  }
+});
 test("discrete actions preserve typing before, structure at action, and later visible input while writes are delayed", async () => {
   const { save, client, calls } = setup();
   let release;
