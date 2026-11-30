@@ -95,6 +95,7 @@ export function Review({
       typeof captureReviewSelection
     > | null>(null),
     [error, setError] = useState(""),
+    [reviewLoadFailed, setReviewLoadFailed] = useState(false),
     [busy, setBusy] = useState(false),
     [showAll, setShowAll] = useState(false),
     [editing, setEditing] = useState<ReviewThread | null>(null),
@@ -108,17 +109,18 @@ export function Review({
       top: number;
       left: number;
     } | null>(null);
+  const reviewError = error || (reviewLoadFailed ? "REVIEW_UNAVAILABLE" : "");
   const noticeOpen = useRef(onOpen);
   noticeOpen.current = onOpen;
   useEffect(() => {
-    if (error)
-      report(error, {
+    if (reviewError)
+      report(reviewError, {
         identity: "review-action",
         passive: true,
         actions: [{ kind: "reviewChanges", run: () => noticeOpen.current() }],
       });
     else resolve("review-action");
-  }, [error, report, resolve]);
+  }, [reviewError, report, resolve]);
   const [loaded, setLoaded] = useState(false);
   const floating = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -186,14 +188,12 @@ export function Review({
       if (!disposed.current && n === generation.current) {
         setCards(page.cards);
         setLoaded(true);
-        setError((error) => (error === "REVIEW_UNAVAILABLE" ? "" : error));
+        setReviewLoadFailed(false);
         setCursor(page.nextCursor);
       }
     } catch {
-      if (!disposed.current && n === generation.current) {
-        retryAction.current = () => refresh();
-        setError("REVIEW_UNAVAILABLE");
-      }
+      if (!disposed.current && n === generation.current)
+        setReviewLoadFailed(true);
     }
   }, [client]);
   useEffect(() => {
@@ -810,11 +810,12 @@ export function Review({
           aria-label={assistantMode ? t.workspaceTab_planning : t.reviewPanel}
         >
           {commentsMode && <h2>{t.reviewPanel}</h2>}
-          {error && (
+          {reviewError && (
             <button
               className="quiet-button"
               onClick={() => {
-                void retryAction.current();
+                if (error) void retryAction.current();
+                else void refresh();
               }}
             >
               {t.retry}
