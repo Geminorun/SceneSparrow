@@ -863,5 +863,15 @@
   "agentRequestUnavailable": "No captured request is available for this turn.",
   "agentCopyJson": "Copy JSON",
   "agentDownloadJson": "Download JSON",
-  "agentJsonCopied": "JSON copied."
+  "agentJsonCopied": "JSON copied.",
+  "markdownManageComments": "Manage comments",
+  "markdownLockAll": "Lock all blocks",
+  "markdownUnlockAll": "Unlock all blocks",
+  "markdownAllUnlocked": "All blocks unlocked",
+  "markdownAllLocked": "All blocks locked",
+  "markdownSomeLocked": "Some blocks locked",
+  "agentApplyChange": "Apply this change",
+  "agentApplyRemaining": "Apply remaining",
+  "markdownEditComment": "Edit comment",
+  "markdownLocksNeedReview": "Locks need review"
 }

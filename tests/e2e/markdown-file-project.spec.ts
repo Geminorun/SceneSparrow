@@ -78,13 +78,16 @@ async function closeSource(page: Page) {
 }
 
 async function openCommentTools(page: Page) {
-  const tools = page.locator(".agent-review-tools");
-  if (!(await tools.isVisible()))
-    await page
-      .getByRole("button", { name: "Open assistant", exact: true })
-      .click();
-  if ((await tools.getAttribute("open")) === null)
-    await tools.locator("summary").click();
+  await page.locator(".document-menu > summary").click();
+  await page
+    .getByRole("button", { name: "Manage comments", exact: true })
+    .click();
+}
+async function closeCommentTools(page: Page) {
+  await page
+    .getByRole("dialog", { name: "Manage comments", exact: true })
+    .getByRole("button", { name: "Close", exact: true })
+    .click();
 }
 
 test("@web-smoke MAW-AC01–02: restored chrome, panes, visual editing, local history and same-ID reopen", async ({
@@ -1478,6 +1481,7 @@ test("@web-smoke MOR-AC04–05: a generated outline with unsupported syntax is e
   expect((await annotationsFile(page)).comments[0].anchor.quote).toBe(
     "中文目标",
   );
+  await closeCommentTools(page);
   await input.fill(visible.replace("中文目标", "Blocked"));
   await expect(input).toHaveValue(visible);
   const updated = visible
@@ -1572,7 +1576,9 @@ test("@web-smoke MOR-AC05: multi-block comments follow outline, survive edits an
   expect(state.comments[0].anchor.quote).toBe(
     "# Comment span\n\n- First target\n- Second target",
   );
+  await closeCommentTools(page);
   await manuscript(page);
+  await openCommentTools(page);
   await expect(page.locator(".markdown-comment")).toHaveCount(0);
   await page.reload();
   await outlineTab(page);
@@ -1580,11 +1586,13 @@ test("@web-smoke MOR-AC05: multi-block comments follow outline, survive edits an
   await expect(page.locator(".markdown-comment")).toContainText(
     "Clarify these beats",
   );
+  await closeCommentTools(page);
   await outlineEditor(page).locator("p").last().click();
   await outlineEditor(page).press("End");
   await outlineEditor(page).pressSequentially(" changed");
   await save(page);
   await expect(page.getByTestId("save-status")).toHaveText("Saved");
+  await openCommentTools(page);
   await page
     .locator(".markdown-comment")
     .getByRole("button", { name: "Show anchor", exact: true })
@@ -1597,6 +1605,7 @@ test("@web-smoke MOR-AC05: multi-block comments follow outline, survive edits an
   await input.fill("Only unrelated tail remains");
   await closeSource(page);
   await save(page);
+  await openCommentTools(page);
   await expect(page.locator(".markdown-comment")).toContainText(
     "Anchor needs repositioning",
   );
@@ -2527,4 +2536,105 @@ test("WWP-AC01 visible draft actions read locked outlines and preserve composer 
   await draft.getByRole("button", { name: "Use Draft", exact: true }).click();
   await expect(editor(page)).toContainText("Draft from locked outline");
   await expect(composer).toHaveValue("Unrelated unsent message 中文");
+});
+
+test("WWP-AC03–04: document menus lock all without a selection and source comments retain selection through IME", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await preferences(page, "off");
+  await editor(page).fill(
+    "# Manuscript\n\nFirst paragraph\n\nSecond paragraph",
+  );
+  await save(page);
+  await expect(page.getByTestId("save-status")).toHaveText("Saved");
+  const actions: any[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST" && request.url().endsWith("/annotations"))
+      actions.push(request.postDataJSON());
+  });
+  for (const kind of ["manuscript", "outline"] as const) {
+    if (kind === "outline") {
+      await outlineTab(page);
+      await outlineEditor(page).fill("# Outline\n\nFirst beat\n\nSecond beat");
+      await save(page);
+      await expect(page.getByTestId("save-status")).toHaveText("Saved");
+    }
+    await page.locator(".document-menu > summary").click();
+    await page
+      .getByRole("button", { name: "Lock all blocks", exact: true })
+      .click();
+    await expect(page.locator(".document-lock-state")).toHaveText(
+      "All blocks locked",
+    );
+    expect(actions.at(-1).action).toBe("lockAll");
+    expect(actions.at(-1).ranges).toBeUndefined();
+    expect((await annotationsFile(page, kind)).locks[0].anchors).toHaveLength(
+      3,
+    );
+    const raw = await source(page);
+    await raw.focus();
+    await raw.evaluate((node: HTMLTextAreaElement) => {
+      const start = node.value.indexOf("First");
+      node.setSelectionRange(start, start + 5);
+      node.dispatchEvent(new Event("select", { bubbles: true }));
+    });
+    await page
+      .getByRole("dialog", { name: "Markdown source", exact: true })
+      .getByRole("button", { name: "Unlock", exact: true })
+      .click();
+    await expect(page.locator(".document-lock-state")).toHaveText(
+      "Some blocks locked",
+    );
+    await page.locator(".document-menu > summary").click();
+    await page
+      .getByRole("button", { name: "Unlock all blocks", exact: true })
+      .click();
+    await expect(page.locator(".document-lock-state")).toHaveText(
+      "All blocks unlocked",
+    );
+  }
+  const raw = await source(page);
+  await raw.focus();
+  await raw.evaluate((node: HTMLTextAreaElement) => {
+    const start = node.value.indexOf("Second beat");
+    node.setSelectionRange(start, start + "Second beat".length);
+    node.dispatchEvent(new Event("select", { bubbles: true }));
+  });
+  const selected = await raw.evaluate((node: HTMLTextAreaElement) => [
+    node.selectionStart,
+    node.selectionEnd,
+  ]);
+  await raw.dispatchEvent("compositionstart");
+  await page
+    .getByRole("dialog", { name: "Markdown source", exact: true })
+    .getByRole("button", { name: "Comment on selection", exact: true })
+    .click();
+  const comments = page.getByRole("dialog", {
+    name: "Manage comments",
+    exact: true,
+  });
+  await expect(comments).not.toBeVisible();
+  await raw.dispatchEvent("compositionend");
+  await expect(comments).toBeVisible();
+  await page
+    .locator("#markdown-comment-composer")
+    .fill("Keep this source selection");
+  await comments
+    .getByRole("button", { name: "Comment on selection", exact: true })
+    .click();
+  await expect(comments.locator(".markdown-comment")).toContainText(
+    "Keep this source selection",
+  );
+  expect((await annotationsFile(page)).comments[0].anchor.quote).toBe(
+    "Second beat",
+  );
+  await closeCommentTools(page);
+  await expect(raw).toBeFocused();
+  expect(
+    await raw.evaluate((node: HTMLTextAreaElement) => [
+      node.selectionStart,
+      node.selectionEnd,
+    ]),
+  ).toEqual(selected);
 });

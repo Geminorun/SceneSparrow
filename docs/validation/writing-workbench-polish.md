@@ -27,3 +27,27 @@ receipts, request details, and the draft adoption caller. The root independently
 passed five Chromium cases, two focused Rust tests, contract generation checks,
 and inspected the 1280 px draft canvas. The providers were synthetic and native
 desktop input remains unverified.
+
+## WWP-T02 — Comments, locks, and per-change review
+
+The document menu now opens comment management. Inline comments and automatic
+revision context still use document annotations. The dialog retains the source
+selection through IME completion and restores it when it closes. One core
+action locks or unlocks all parsed blocks of the active document. A new lock
+cannot replace detached protection. Explicit unlock clears the active document's
+locks while preserving the other document's locks.
+
+Proposal apply sends a server-owned scope ID or applies all remaining scopes.
+The existing receipt preserves confirmed IDs, the new base revision, and the
+pending target across an interrupted acknowledgment. Scoped apply adjusts later
+UTF-8 offsets, checks live locks and comment identity, and resolves only the
+comments it actually addresses. Older whole-apply receipts remain readable.
+
+Implementation checks passed 17 targeted Chromium cases and a final header
+and source-IME run, 11 client/diff unit cases, application and infrastructure
+Agent tests, service Clippy, format and contract checks, and typecheck.
+Independent Ponytail Review traced apply, reopen, discard, revision and lock
+guards, and comment ownership. The root passed four focused Chromium cases
+and seven core tests. The final detached-anchor test also passed after the
+protection correction. Review captures at 1280 and 960 px verified the shared
+reading column and single action bar.

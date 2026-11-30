@@ -2058,6 +2058,13 @@ pub struct MarkdownAnnotations {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", deny_unknown_fields)]
 pub enum MarkdownAnnotationAction {
+    #[serde(rename = "lockAll")]
+    LockAll {
+        #[serde(rename = "revision")]
+        revision: String,
+        #[serde(rename = "locked")]
+        locked: bool,
+    },
     #[serde(rename = "lockBlocks")]
     LockBlocks {
         #[serde(rename = "revision")]
@@ -2370,6 +2377,13 @@ pub struct AgentSession {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentApply {
+    #[serde(
+        rename = "scopeId",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nonnull"
+    )]
+    pub scope_id: Option<String>,
     #[serde(rename = "proposalId")]
     pub proposal_id: String,
 }
@@ -2436,6 +2450,20 @@ pub enum AgentEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AgentApplyResult {
+    #[serde(
+        rename = "appliedScopeIds",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nonnull"
+    )]
+    pub applied_scope_ids: Option<Vec<String>>,
+    #[serde(
+        rename = "complete",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nonnull"
+    )]
+    pub complete: Option<bool>,
     #[serde(rename = "projectId")]
     pub project_id: String,
     #[serde(rename = "kind")]

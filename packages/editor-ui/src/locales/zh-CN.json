@@ -863,5 +863,15 @@
   "agentRequestUnavailable": "此轮没有可用的发送记录。",
   "agentCopyJson": "复制 JSON",
   "agentDownloadJson": "下载 JSON",
-  "agentJsonCopied": "已复制 JSON。"
+  "agentJsonCopied": "已复制 JSON。",
+  "markdownManageComments": "管理评论",
+  "markdownLockAll": "锁定全部段落",
+  "markdownUnlockAll": "解锁全部段落",
+  "markdownAllUnlocked": "全部段落未锁定",
+  "markdownAllLocked": "全部段落已锁定",
+  "markdownSomeLocked": "部分段落已锁定",
+  "agentApplyChange": "应用此处修改",
+  "agentApplyRemaining": "应用剩余修改",
+  "markdownEditComment": "编辑评论",
+  "markdownLocksNeedReview": "锁定锚点待核对"
 }

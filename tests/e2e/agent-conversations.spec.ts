@@ -22,6 +22,7 @@ async function fixture(page: Page, batchPreview = false) {
     engineId: string;
     modelId: string;
   }[] = [];
+  const applies: { proposalId: string; scopeId?: string }[] = [];
   let held: (() => void) | undefined;
   await page.addInitScript(() => {
     localStorage.setItem(
@@ -225,32 +226,66 @@ async function fixture(page: Page, batchPreview = false) {
       if (action === "apply") {
         const docPath = `/api/v1/markdown-projects/${projectId}/documents/${turn.context.kind}`;
         const doc = await (await page.request.get(docPath)).json();
-        const { proposalText } =
-          await import("../../packages/editor-ui/src/agent/context");
-        const text = proposalText(
-          { ...turn.context, session: {}, epoch: 0, text: doc.text },
-          turn.proposal!,
+        applies.push(body);
+        const prior = turn.applyResult?.appliedScopeIds ?? [];
+        const changes = turn.proposal!.batch!.changes.filter(
+          (change) =>
+            !prior.includes(change.scopeId) &&
+            (!body.scopeId || body.scopeId === change.scopeId),
         );
+        const scopes = turn.context.batch!.scopes;
+        const edits = changes
+          .map((change) => {
+            const scope = scopes.find((s) => s.id === change.scopeId)!;
+            const delta = turn
+              .proposal!.batch!.changes.filter((c) => prior.includes(c.scopeId))
+              .reduce((delta, c) => {
+                const earlier = scopes.find((s) => s.id === c.scopeId)!;
+                return (
+                  delta +
+                  (earlier.selection.range.end <= scope.selection.range.start
+                    ? Buffer.byteLength(c.text) -
+                      Buffer.byteLength(earlier.selection.quote)
+                    : 0)
+                );
+              }, 0);
+            return {
+              change,
+              scope,
+              start: scope.selection.range.start + delta,
+              end: scope.selection.range.end + delta,
+            };
+          })
+          .sort((a, b) => b.start - a.start);
+        let bytes = Buffer.from(doc.text);
+        for (const edit of edits)
+          bytes = Buffer.concat([
+            bytes.subarray(0, edit.start),
+            Buffer.from(edit.change.text),
+            bytes.subarray(edit.end),
+          ]);
         const saved = await page.request.post(docPath, {
-          data: { revision: doc.revision, text },
+          data: { revision: doc.revision, text: bytes.toString() },
         });
         expect(saved.ok()).toBe(true);
         const result = await saved.json();
-        for (const change of turn.proposal!.batch!.changes) {
-          const scope = turn.context.batch!.scopes.find(
-            (scope) => scope.id === change.scopeId,
-          )!;
+        for (const { scope } of edits) {
           for (const id of scope.commentIds)
             await page.request.post(`${docPath}/annotations`, {
               data: { action: "resolve", id },
             });
         }
-        turn.outcome = "applied";
+        const appliedScopeIds = [...prior, ...changes.map((c) => c.scopeId)];
+        const complete =
+          appliedScopeIds.length === turn.proposal!.batch!.changes.length;
+        if (complete) turn.outcome = "applied";
         turn.applyResult = {
           projectId: projectId!,
           kind: turn.context.kind,
           revision: result.revision,
           proposalId: turn.proposal!.id,
+          appliedScopeIds,
+          complete,
         };
         return route.fulfill({ json: turn.applyResult });
       }
@@ -379,6 +414,7 @@ async function fixture(page: Page, batchPreview = false) {
   return {
     sessions,
     submitted,
+    applies,
     waiting: () => !!held,
     release: () => held?.(),
   };
@@ -617,7 +653,7 @@ test("MAI-AC05–06 / AWR-AC06/12 ordinary send captures the document notes and 
     "Outline · 3 open comments",
   );
   await expect(
-    page.getByRole("button", { name: "Apply all", exact: true }),
+    page.getByRole("button", { name: "Apply remaining", exact: true }),
   ).toHaveCount(0);
   const review = page.getByRole("dialog", {
     name: "Review changes",
@@ -642,7 +678,7 @@ test("MAI-AC05–06 / AWR-AC06/12 ordinary send captures the document notes and 
       review.getByRole("button", { name: "Previous", exact: true }),
     ).toBeDisabled();
     await expect(
-      review.getByRole("button", { name: "Apply all", exact: true }),
+      review.getByRole("button", { name: "Apply this change", exact: true }),
     ).toHaveClass("primary-button");
     const bounds = await review.boundingBox();
     expect(bounds!.width).toBeGreaterThan(800);
@@ -685,8 +721,38 @@ test("MAI-AC05–06 / AWR-AC06/12 ordinary send captures the document notes and 
   await page
     .getByRole("button", { name: "Review changes", exact: true })
     .click();
-  await review.getByRole("button", { name: "Apply all", exact: true }).click();
+  await review
+    .getByRole("button", { name: "Apply this change", exact: true })
+    .click();
+  await expect(
+    review.getByText("Change 1 of 1", { exact: true }),
+  ).toBeVisible();
+  expect(state.applies[0]).toEqual({
+    proposalId: pendingProposal!.id,
+    scopeId: pendingProposal!.batch!.changes[0]!.scopeId,
+  });
+  let partial = await (await page.request.get(docPath)).json();
+  expect(partial.text).toContain("Second detail");
+  expect(partial.text).toContain("The city wakes at dawn");
+  await page.reload();
+  await page
+    .locator(".writing-view-switch")
+    .getByRole("button", { name: "Outline", exact: true })
+    .click();
+  await page
+    .getByRole("button", { name: "Open assistant", exact: true })
+    .click();
+  await page
+    .getByRole("button", { name: "Review changes", exact: true })
+    .click();
+  await expect(
+    review.getByText("Change 1 of 1", { exact: true }),
+  ).toBeVisible();
+  await review
+    .getByRole("button", { name: "Apply remaining", exact: true })
+    .click();
   await expect(page.getByText("Applied", { exact: true })).toBeVisible();
+  expect(state.applies[1]).toEqual({ proposalId: pendingProposal!.id });
   await expect(page.locator(".agent-pending-comments")).toHaveText(
     "Open comments: 1",
   );
@@ -755,7 +821,7 @@ test("AWR-AC08 Ask waits for a question, keeps research read-only, and restores 
     "Manuscript · Read-only research",
   );
   await expect(
-    page.getByRole("button", { name: "Apply all", exact: true }),
+    page.getByRole("button", { name: "Apply remaining", exact: true }),
   ).toHaveCount(0);
   await send(page, "请用公开资料查证这句话的出处。");
   const citation = page.getByRole("link", {

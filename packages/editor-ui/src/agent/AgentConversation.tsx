@@ -1,12 +1,7 @@
-import {
-  useEffect,
-  useRef,
-  useState,
-  useSyncExternalStore,
-  type ReactNode,
-} from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import type {
+  AgentApplyResult,
   AgentContext,
   AgentConversationSummary,
   AgentGeneration,
@@ -25,7 +20,8 @@ import {
 } from "../feedback/NotificationPresenter";
 import { errorMessage } from "../feedback/notifications";
 import type { CompositionActions } from "../project-session/composition-actions";
-import { ExchangeComparison } from "../markdown/ExchangeComparison";
+import { reviewLines } from "./review-diff";
+import { trapDialogFocus } from "../ui/dialog-focus";
 import { agentAttachment, proposalText, type AgentCapture } from "./context";
 import { AgentSessionDetails } from "./AgentSessionDetails";
 import { conversationDefaults, type AgentCatalog } from "./catalog";
@@ -55,6 +51,7 @@ type Turn = {
   proposal?: AgentProposal | undefined;
   outcome?: "applied" | "discarded" | undefined;
   applying?: boolean;
+  applyResult?: AgentApplyResult | undefined;
 };
 export function AgentConversation({
   client,
@@ -74,7 +71,6 @@ export function AgentConversation({
   jump,
   generate,
   openGeneration,
-  review,
   draftAction,
   generationBusy,
 }: {
@@ -95,7 +91,8 @@ export function AgentConversation({
     proposal: AgentProposal,
     sessionId: string,
     turnId: string,
-  ) => Promise<void>;
+    scopeId?: string,
+  ) => Promise<AgentApplyResult>;
   restoreCapture: (context: AgentContext) => AgentCapture;
   jump?: (context: AgentContext, selection: AgentSelection) => void;
   generate: (
@@ -104,7 +101,6 @@ export function AgentConversation({
     conversation: () => Promise<string>,
   ) => Promise<boolean>;
   openGeneration: (generation: AgentGeneration) => Promise<void>;
-  review?: ReactNode;
   draftAction?: { current: (() => void) | null };
   generationBusy?: (busy: boolean) => void;
 }) {
@@ -326,6 +322,7 @@ export function AgentConversation({
         error: turn.errorCode ?? turn.applyError,
         proposal: turn.proposal ?? undefined,
         outcome: turn.outcome ?? undefined,
+        applyResult: turn.applyResult ?? undefined,
       }));
       setTurns(loaded);
       setGenerations(owner.generations);
@@ -635,7 +632,47 @@ export function AgentConversation({
       void refreshHistory().catch(notice.report);
     }
   }
-  function proposalControls(turn: Turn) {
+  function applyTurn(turn: Turn, scopeId?: string) {
+    if (turn.applying || !turn.sessionId || !turn.id) return;
+    turn.applying = true;
+    redraw();
+    void Promise.resolve()
+      .then(() => {
+        const capture = turn.proposal!.batch
+          ? restoreCapture(turn.proposal!.context)
+          : (turn.capture ?? restoreCapture(turn.proposal!.context));
+        if (!turn.proposal!.batch) proposalText(capture, turn.proposal!);
+        return apply(
+          capture,
+          turn.proposal!,
+          turn.sessionId!,
+          turn.id!,
+          scopeId,
+        );
+      })
+      .then((result) => {
+        turn.applyResult = result;
+        delete turn.capture;
+        delete turn.error;
+        if (result.complete !== false) {
+          turn.outcome = "applied";
+          dismissReview();
+        } else setChangeIndex(0);
+      })
+      .catch((failure) => {
+        turn.error = failure;
+        notice.report(failure);
+      })
+      .finally(() => {
+        turn.applying = false;
+        redraw();
+      });
+  }
+  function proposalControls(
+    turn: Turn,
+    scopeId?: string,
+    selected?: AgentSelection | null,
+  ) {
     return turn.outcome ? (
       <p role="status">
         {turn.outcome === "applied" ? t.agentApplied : t.agentDiscarded}
@@ -643,43 +680,7 @@ export function AgentConversation({
     ) : (
       <div className="agent-toolbar">
         <button
-          className={turn.proposal?.batch ? "primary-button" : undefined}
-          disabled={turn.applying}
-          onClick={() => {
-            if (turn.applying || !turn.sessionId || !turn.id) return;
-            turn.applying = true;
-            redraw();
-            void Promise.resolve()
-              .then(() => {
-                const capture =
-                  turn.capture ?? restoreCapture(turn.proposal!.context);
-                if (!turn.proposal!.batch)
-                  proposalText(capture, turn.proposal!);
-                return apply(
-                  capture,
-                  turn.proposal!,
-                  turn.sessionId!,
-                  turn.id!,
-                );
-              })
-              .then(() => {
-                turn.outcome = "applied";
-                delete turn.error;
-                setReviewTurn((current) => (current === turn ? null : current));
-              })
-              .catch((failure) => {
-                turn.error = failure;
-                notice.report(failure);
-              })
-              .finally(() => {
-                turn.applying = false;
-                redraw();
-              });
-          }}
-        >
-          {t.agentApplyAll}
-        </button>
-        <button
+          className="quiet-button"
           disabled={turn.applying}
           onClick={() =>
             void client
@@ -689,7 +690,7 @@ export function AgentConversation({
               })
               .then(() => {
                 turn.outcome = "discarded";
-                setReviewTurn((current) => (current === turn ? null : current));
+                dismissReview();
                 redraw();
               })
               .catch(notice.report)
@@ -697,6 +698,63 @@ export function AgentConversation({
         >
           {t.agentDiscard}
         </button>
+        {jump && selected && (
+          <button
+            className="quiet-button"
+            onClick={() => {
+              try {
+                // Leave the native top layer before focusing the original editor.
+                reviewDialog.current?.close();
+                setReviewTurn(null);
+                const appliedIds = turn.applyResult?.appliedScopeIds ?? [];
+                let delta = 0;
+                for (const done of turn.proposal!.batch?.changes ?? []) {
+                  if (!appliedIds.includes(done.scopeId)) continue;
+                  const original = turn.proposal!.context.batch?.scopes.find(
+                    (item) => item.id === done.scopeId,
+                  )?.selection;
+                  if (original && original.range.end <= selected.range.start)
+                    delta +=
+                      new TextEncoder().encode(done.text).length -
+                      new TextEncoder().encode(original.quote).length;
+                }
+                jump(
+                  {
+                    ...turn.proposal!.context,
+                    revision:
+                      turn.applyResult?.revision ??
+                      turn.proposal!.context.revision,
+                  },
+                  {
+                    ...selected,
+                    range: {
+                      start: selected.range.start + delta,
+                      end: selected.range.end + delta,
+                    },
+                  },
+                );
+              } catch (failure) {
+                notice.report(failure);
+              }
+            }}
+          >
+            {t.agentJumpOriginal}
+          </button>
+        )}
+        <div className="agent-review-main-actions">
+          {turn.proposal?.batch && (
+            <button disabled={turn.applying} onClick={() => applyTurn(turn)}>
+              {t.agentApplyRemaining}
+            </button>
+          )}
+          <button
+            className="primary-button"
+            disabled={turn.applying}
+            onClick={() => applyTurn(turn, scopeId)}
+          >
+            {t.agentApplyChange}
+          </button>
+        </div>
       </div>
     );
   }
@@ -710,6 +768,16 @@ export function AgentConversation({
       }),
     ),
   ].sort((a, b) => a.createdAt - b.createdAt);
+  const reviewChanges = reviewTurn?.proposal?.batch?.changes.filter(
+    (c) => !reviewTurn.applyResult?.appliedScopeIds?.includes(c.scopeId),
+  );
+  const reviewCount = reviewChanges?.length ?? 1;
+  const reviewChange = reviewChanges?.[Math.min(changeIndex, reviewCount - 1)];
+  const reviewScope = reviewTurn?.proposal?.context.batch?.scopes.find(
+    (scope) => scope.id === reviewChange?.scopeId,
+  );
+  const reviewSelection =
+    reviewScope?.selection ?? reviewTurn?.proposal?.context.selection;
   return (
     <div className="agent-conversation">
       {detailsSession && client?.requestDetails && (
@@ -1080,12 +1148,6 @@ export function AgentConversation({
             </article>
           ) : null,
         )}
-        {review && (
-          <details id="agent-review-tools" className="agent-review-tools">
-            <summary>{t.workspaceTab_review}</summary>
-            {review}
-          </details>
-        )}
       </div>
       {!following && (
         <button
@@ -1283,6 +1345,7 @@ export function AgentConversation({
           <dialog
             ref={reviewDialog}
             className="agent-review-dialog"
+            onKeyDown={(event) => trapDialogFocus(event, event.currentTarget)}
             aria-label={t.agentReviewChanges}
             onCancel={(event) => {
               event.preventDefault();
@@ -1299,6 +1362,31 @@ export function AgentConversation({
                     : t.manuscript}
                 </p>
               </div>
+              <nav
+                className="agent-review-navigation"
+                aria-label={t.agentChangeNavigation}
+              >
+                <button
+                  disabled={changeIndex === 0}
+                  onClick={() => setChangeIndex(changeIndex - 1)}
+                >
+                  {t.agentPreviousChange}
+                </button>
+                <span>
+                  {t.agentChangePosition
+                    .replace(
+                      "{current}",
+                      String(reviewCount ? changeIndex + 1 : 0),
+                    )
+                    .replace("{total}", String(reviewCount))}
+                </span>
+                <button
+                  disabled={changeIndex + 1 >= reviewCount}
+                  onClick={() => setChangeIndex(changeIndex + 1)}
+                >
+                  {t.agentNextChange}
+                </button>
+              </nav>
               <button
                 autoFocus
                 className="quiet-button"
@@ -1310,43 +1398,20 @@ export function AgentConversation({
             <div className="agent-review-body">
               {(() => {
                 const proposal = reviewTurn.proposal!;
-                const changes = proposal.batch?.changes;
-                const change = changes?.[changeIndex];
-                const scope = change
-                  ? proposal.context.batch?.scopes.find(
-                      (item) => item.id === change.scopeId,
-                    )
-                  : undefined;
-                const selection =
-                  scope?.selection ?? proposal.context.selection;
-                const count = changes?.length ?? 1;
+                const change = reviewChange;
+                const scope = reviewScope;
+                const selection = reviewSelection;
+                const count = reviewCount;
                 return (
                   <>
-                    <nav
-                      className="agent-review-navigation"
-                      aria-label={t.agentChangeNavigation}
-                    >
-                      <button
-                        disabled={changeIndex === 0}
-                        onClick={() => setChangeIndex(changeIndex - 1)}
-                      >
-                        {t.agentPreviousChange}
-                      </button>
-                      <span>
-                        {t.agentChangePosition
-                          .replace(
-                            "{current}",
-                            String(count ? changeIndex + 1 : 0),
-                          )
-                          .replace("{total}", String(count))}
-                      </span>
-                      <button
-                        disabled={changeIndex + 1 >= count}
-                        onClick={() => setChangeIndex(changeIndex + 1)}
-                      >
-                        {t.agentNextChange}
-                      </button>
-                    </nav>
+                    {selection && (
+                      <p className="agent-change-location">
+                        {selection.quote
+                          .split("\n")
+                          .find((line) => line.trim())
+                          ?.slice(0, 100)}
+                      </p>
+                    )}
                     {scope && (
                       <ul className="agent-batch-comments">
                         {scope.commentIds.map((id) => (
@@ -1361,32 +1426,29 @@ export function AgentConversation({
                       </ul>
                     )}
                     {count > 0 && (
-                      <ExchangeComparison
-                        current={selection?.quote ?? ""}
-                        returned={change?.text ?? proposal.text}
-                        t={t}
-                        labels={{
-                          original: t.agentBatchOriginal,
-                          proposed: t.agentBatchProposed,
-                        }}
-                      />
-                    )}
-                    {jump && selection && count > 0 && (
-                      <button
-                        className="quiet-button"
-                        onClick={() => {
-                          try {
-                            // Leave the native top layer before focusing the original editor.
-                            reviewDialog.current?.close();
-                            setReviewTurn(null);
-                            jump(proposal.context, selection);
-                          } catch (failure) {
-                            notice.report(failure);
-                          }
-                        }}
-                      >
-                        {t.agentJumpOriginal}
-                      </button>
+                      <div className="agent-document-diff">
+                        {reviewLines(
+                          selection?.quote ?? "",
+                          change?.text ?? proposal.text,
+                        ).map((line, index) => (
+                          <div
+                            key={index}
+                            className={`agent-diff-line agent-diff-${line.kind}`}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className="agent-diff-sign"
+                            >
+                              {line.kind === "removed"
+                                ? "−"
+                                : line.kind === "added"
+                                  ? "+"
+                                  : " "}
+                            </span>
+                            <span>{line.text || "\u00a0"}</span>
+                          </div>
+                        ))}
+                      </div>
                     )}
                     {!!proposal.batch?.unresolved.length && (
                       <ul className="agent-batch-unresolved">
@@ -1410,10 +1472,15 @@ export function AgentConversation({
             </div>
             <footer className="agent-review-footer">
               {!!reviewTurn.error && (
-                <p role="status">{errorMessage(reviewTurn.error, t)}</p>
+                <p role="status" className="markdown-conflict">
+                  {errorMessage(reviewTurn.error, t)}
+                </p>
               )}
-              <p className="muted">{t.agentWholeProposal}</p>
-              {proposalControls(reviewTurn)}
+              {proposalControls(
+                reviewTurn,
+                reviewChange?.scopeId,
+                reviewSelection,
+              )}
             </footer>
           </dialog>,
           document.body,

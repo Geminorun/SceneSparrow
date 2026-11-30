@@ -170,7 +170,13 @@ async fn apply(
         return error("AGENT_REQUEST_INVALID");
     };
     execute(state, move |s| {
-        s.apply(&project, &session, &turn, &body.proposal_id)
+        s.apply_scope(
+            &project,
+            &session,
+            &turn,
+            &body.proposal_id,
+            body.scope_id.as_deref(),
+        )
     })
     .await
 }

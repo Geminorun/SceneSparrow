@@ -393,3 +393,65 @@ test("AWR-AC06 grouped replacements preserve BOM, CRLF and all bytes between kno
     /AGENT_SELECTION_INVALID/,
   );
 });
+
+test("WWP-AC05 HTTP apply sends only the proposal and optional stable scope identity", async () => {
+  const original = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (_url, options) => {
+    calls.push(JSON.parse(options.body));
+    return new Response(
+      JSON.stringify({
+        projectId: "project",
+        kind: "outline",
+        revision: "next",
+        proposalId: "proposal",
+        appliedScopeIds: ["scope-a"],
+        complete: false,
+      }),
+      { headers: { "content-type": "application/json" } },
+    );
+  };
+  try {
+    const client = createHttpClient("http://local").agent;
+    const progress = await client.apply(
+      "project",
+      "session",
+      "turn",
+      "proposal",
+      "scope-a",
+    );
+    assert.deepEqual(calls[0], { proposalId: "proposal", scopeId: "scope-a" });
+    assert.equal(progress.complete, false);
+    await client.apply("project", "session", "turn", "proposal");
+    assert.deepEqual(calls[1], { proposalId: "proposal" });
+  } finally {
+    globalThis.fetch = original;
+  }
+});
+
+test("WWP-AC05 document diff keeps unchanged lines neutral between separate edits", async () => {
+  const { reviewLines } =
+    await import("../../packages/editor-ui/src/agent/review-diff.ts");
+  const lines = reviewLines(
+    "Title\nOld 中文\nContext\nOld ending\nTail",
+    "Title\nNew 中文\nContext\nNew ending\nTail",
+  );
+  assert.deepEqual(
+    lines.filter((l) => l.kind === "context").map((l) => l.text),
+    ["Title", "Context", "Tail"],
+  );
+  assert.deepEqual(
+    lines
+      .filter((l) => l.kind !== "added")
+      .map((l) => l.text)
+      .join("\n"),
+    "Title\nOld 中文\nContext\nOld ending\nTail",
+  );
+  assert.deepEqual(
+    lines
+      .filter((l) => l.kind !== "removed")
+      .map((l) => l.text)
+      .join("\n"),
+    "Title\nNew 中文\nContext\nNew ending\nTail",
+  );
+});

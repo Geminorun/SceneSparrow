@@ -42,6 +42,42 @@ pub trait AgentDocuments: Send + Sync {
     fn recover_apply(&self, _proposal: &AgentProposal) -> Result<Option<MarkdownDocument>> {
         Ok(None)
     }
+    fn apply_scope(
+        &self,
+        proposal: &AgentProposal,
+        scope: Option<&str>,
+    ) -> Result<(MarkdownDocument, Vec<String>)> {
+        if scope.is_some() {
+            return Err("AGENT_PROPOSAL_STALE");
+        }
+        self.apply(proposal).map(|doc| {
+            (
+                doc,
+                proposal
+                    .batch
+                    .as_ref()
+                    .map(|b| b.changes.iter().map(|c| c.scope_id.clone()).collect())
+                    .unwrap_or_default(),
+            )
+        })
+    }
+    fn apply_progress(
+        &self,
+        proposal: &AgentProposal,
+    ) -> Result<Option<(MarkdownDocument, Vec<String>)>> {
+        self.recover_apply(proposal).map(|doc| {
+            doc.map(|doc| {
+                (
+                    doc,
+                    proposal
+                        .batch
+                        .as_ref()
+                        .map(|b| b.changes.iter().map(|c| c.scope_id.clone()).collect())
+                        .unwrap_or_default(),
+                )
+            })
+        })
+    }
     fn conversations(&self, _project: &str) -> Result<AgentConversationHistory> {
         Ok(AgentConversationHistory {
             current_id: None,
@@ -286,6 +322,41 @@ impl AgentSessions {
             .as_millis() as i64;
         self.documents.save_conversation(&s.snapshot())
     }
+    fn reconcile_apply(&self, turn: &mut AgentTurn) -> Result<bool> {
+        if turn.outcome.is_some() {
+            return Ok(false);
+        }
+        let Some(proposal) = &turn.proposal else {
+            return Ok(false);
+        };
+        match self.documents.apply_progress(proposal) {
+            Ok(Some((doc, ids))) => {
+                let complete = proposal
+                    .batch
+                    .as_ref()
+                    .is_none_or(|b| ids.len() == b.changes.len());
+                let result = AgentApplyResult {
+                    project_id: doc.project_id,
+                    kind: doc.kind,
+                    revision: doc.revision.ok_or("AGENT_STATE_UNAVAILABLE")?,
+                    proposal_id: proposal.id.clone(),
+                    complete: Some(complete),
+                    applied_scope_ids: Some(ids),
+                };
+                if turn.apply_result.as_ref() == Some(&result) {
+                    return Ok(false);
+                }
+                turn.apply_result = Some(result);
+                turn.apply_error = None;
+                if complete {
+                    turn.outcome = Some(AgentTurnOutcome::Applied);
+                }
+                Ok(true)
+            }
+            Err(code) => Err(code),
+            Ok(None) => Ok(false),
+        }
+    }
     fn restore(&self, project: &str, id: &str) -> Result<()> {
         self.documents.authorize(project)?;
         let mut sessions = self
@@ -297,23 +368,8 @@ impl AgentSessions {
         }
         let mut view = self.documents.load_conversation(project, id)?;
         for turn in &mut view.turns {
-            if turn.outcome.is_none()
-                && let Some(proposal) = &turn.proposal
-            {
-                match self.documents.recover_apply(proposal) {
-                    Ok(Some(doc)) => {
-                        turn.apply_result = Some(AgentApplyResult {
-                            project_id: doc.project_id,
-                            kind: doc.kind,
-                            revision: doc.revision.ok_or("AGENT_STATE_UNAVAILABLE")?,
-                            proposal_id: proposal.id.clone(),
-                        });
-                        turn.apply_error = None;
-                        turn.outcome = Some(AgentTurnOutcome::Applied);
-                    }
-                    Err(code) => turn.apply_error = Some(code.into()),
-                    Ok(None) => {}
-                }
+            if let Err(code) = self.reconcile_apply(turn) {
+                turn.apply_error = Some(code.into());
             }
         }
         if sessions.len() >= MAX_SESSIONS {
@@ -347,32 +403,26 @@ impl AgentSessions {
                     instruction: view.instruction.clone(),
                     attachment: view.attachment.clone(),
                 };
-                let apply = view.apply_result.clone().map(Ok).or_else(|| {
-                    if view.proposal.as_ref().is_some_and(|p| p.batch.is_some())
-                        && matches!(
-                            view.apply_error.as_deref(),
-                            Some(
-                                "MARKDOWN_STORAGE_UNAVAILABLE" | "MARKDOWN_ANNOTATIONS_UNAVAILABLE"
-                            )
-                        )
-                    {
-                        return None;
-                    }
-                    view.apply_error.as_deref().map(|code| {
-                        Err(match code {
-                            "MARKDOWN_CONFLICT" => "MARKDOWN_CONFLICT",
-                            "MARKDOWN_LOCKED" => "MARKDOWN_LOCKED",
-                            "MARKDOWN_LOCK_CONFLICT" => "MARKDOWN_LOCK_CONFLICT",
-                            "MARKDOWN_STORAGE_UNAVAILABLE" => "MARKDOWN_STORAGE_UNAVAILABLE",
-                            "AGENT_SELECTION_INVALID" => "AGENT_SELECTION_INVALID",
-                            "AGENT_OUTPUT_INVALID" => "AGENT_OUTPUT_INVALID",
-                            "AGENT_STATE_UNAVAILABLE" => "AGENT_STATE_UNAVAILABLE",
-                            "MARKDOWN_PROJECT_INVALID" => "MARKDOWN_PROJECT_INVALID",
-                            "MARKDOWN_TEXT_INVALID" => "MARKDOWN_TEXT_INVALID",
-                            _ => "AGENT_PROPOSAL_STALE",
+                let apply = if view.proposal.as_ref().is_some_and(|p| p.batch.is_some()) {
+                    None
+                } else {
+                    view.apply_result.clone().map(Ok).or_else(|| {
+                        view.apply_error.as_deref().map(|code| {
+                            Err(match code {
+                                "MARKDOWN_CONFLICT" => "MARKDOWN_CONFLICT",
+                                "MARKDOWN_LOCKED" => "MARKDOWN_LOCKED",
+                                "MARKDOWN_LOCK_CONFLICT" => "MARKDOWN_LOCK_CONFLICT",
+                                "MARKDOWN_STORAGE_UNAVAILABLE" => "MARKDOWN_STORAGE_UNAVAILABLE",
+                                "AGENT_SELECTION_INVALID" => "AGENT_SELECTION_INVALID",
+                                "AGENT_OUTPUT_INVALID" => "AGENT_OUTPUT_INVALID",
+                                "AGENT_STATE_UNAVAILABLE" => "AGENT_STATE_UNAVAILABLE",
+                                "MARKDOWN_PROJECT_INVALID" => "MARKDOWN_PROJECT_INVALID",
+                                "MARKDOWN_TEXT_INVALID" => "MARKDOWN_TEXT_INVALID",
+                                _ => "AGENT_PROPOSAL_STALE",
+                            })
                         })
                     })
-                });
+                };
                 let events = vec![AgentEvent::Final {
                     sequence: 1,
                     project_id: project.into(),
@@ -456,20 +506,8 @@ impl AgentSessions {
                     .iter_mut()
                     .find(|t| t.view.id == action.value)
                     .ok_or("AGENT_TURN_NOT_FOUND")?;
-                if t.view.outcome.is_none()
-                    && let Some(proposal) = &t.view.proposal
-                    && let Some(doc) = self.documents.recover_apply(proposal)?
-                {
-                    let result = AgentApplyResult {
-                        project_id: doc.project_id,
-                        kind: doc.kind,
-                        revision: doc.revision.ok_or("AGENT_STATE_UNAVAILABLE")?,
-                        proposal_id: proposal.id.clone(),
-                    };
-                    t.view.apply_result = Some(result.clone());
-                    t.view.outcome = Some(AgentTurnOutcome::Applied);
-                    t.view.apply_error = None;
-                    t.apply = Some(Ok(result));
+                self.reconcile_apply(&mut t.view)?;
+                if t.view.outcome == Some(AgentTurnOutcome::Applied) {
                     self.persist(s)?;
                     return Err("AGENT_PROPOSAL_STALE");
                 }
@@ -627,6 +665,25 @@ impl AgentSessions {
             .lock()
             .map_err(|_| "AGENT_STATE_UNAVAILABLE")?;
         let s = session(&mut sessions, project, id)?;
+        let mut recovered = false;
+        for t in &mut s.turns {
+            match self.reconcile_apply(&mut t.view) {
+                Ok(true) => {
+                    recovered = true;
+                    if t.view.outcome == Some(AgentTurnOutcome::Applied) {
+                        t.apply = t.view.apply_result.clone().map(Ok);
+                    }
+                }
+                Err(code) => {
+                    recovered |= t.view.apply_error.as_deref() != Some(code);
+                    t.view.apply_error = Some(code.into());
+                }
+                Ok(false) => {}
+            }
+        }
+        if recovered {
+            self.persist(s)?;
+        }
         if s.turns
             .iter()
             .any(|t| t.view.error_code.as_deref() == Some("AGENT_TIMEOUT"))
@@ -1144,6 +1201,9 @@ impl AgentSessions {
             .filter(|s| s.view.project_id == project)
             .ok_or("AGENT_SESSION_NOT_FOUND")?;
         for t in &mut s.turns {
+            if let Err(code) = self.reconcile_apply(&mut t.view) {
+                t.view.apply_error = Some(code.into());
+            }
             settle(t, &s.view, AgentTurnStatus::Cancelled, None, String::new());
         }
         if !s.closed {
@@ -1186,6 +1246,16 @@ impl AgentSessions {
         turn: &str,
         proposal: &str,
     ) -> Result<AgentApplyResult> {
+        self.apply_scope(project, id, turn, proposal, None)
+    }
+    pub fn apply_scope(
+        &self,
+        project: &str,
+        id: &str,
+        turn: &str,
+        proposal: &str,
+        scope: Option<&str>,
+    ) -> Result<AgentApplyResult> {
         self.restore(project, id)?;
         let mut sessions = self
             .sessions
@@ -1220,25 +1290,27 @@ impl AgentSessions {
         if t.view.outcome == Some(AgentTurnOutcome::Discarded) {
             return Err("AGENT_PROPOSAL_STALE");
         }
-        if let Some(result) = &t.apply {
+        if (p.batch.is_none() || t.view.outcome == Some(AgentTurnOutcome::Applied))
+            && let Some(result) = &t.apply
+        {
             return result.clone();
         }
-        let result = self.documents.apply(p).and_then(|doc| {
+        let result = self.documents.apply_scope(p, scope).and_then(|(doc, ids)| {
             Ok(AgentApplyResult {
                 project_id: doc.project_id,
                 kind: doc.kind,
                 revision: doc.revision.ok_or("AGENT_STATE_UNAVAILABLE")?,
                 proposal_id: p.id.clone(),
+                complete: Some(
+                    p.batch
+                        .as_ref()
+                        .is_none_or(|b| ids.len() == b.changes.len()),
+                ),
+                applied_scope_ids: Some(ids),
             })
         });
-        // A repeated Apply returns the original outcome, including conflicts; retry needs a new turn.
-        t.apply = if p.batch.is_some()
-            && result.as_ref().err().is_some_and(|e| {
-                matches!(
-                    *e,
-                    "MARKDOWN_STORAGE_UNAVAILABLE" | "MARKDOWN_ANNOTATIONS_UNAVAILABLE"
-                )
-            }) {
+        // Batch retries consult their durable receipt; one rejected scope cannot fence independent scopes.
+        t.apply = if p.batch.is_some() {
             None
         } else {
             Some(result.clone())
@@ -1247,7 +1319,10 @@ impl AgentSessions {
             Ok(value) => {
                 t.view.apply_error = None;
                 t.view.apply_result = Some(value.clone());
-                t.view.outcome = Some(AgentTurnOutcome::Applied);
+                if value.complete != Some(false) {
+                    t.view.outcome = Some(AgentTurnOutcome::Applied);
+                    t.apply = Some(Ok(value.clone()));
+                }
             }
             Err(code) => t.view.apply_error = Some((*code).into()),
         }
