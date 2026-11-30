@@ -590,7 +590,18 @@ for (const change of ["text", "scope", "history"] as const) {
         writes.filter((write) => write.type === "SaveReview"),
       ).toHaveLength(1);
       expect(provider.calls).toHaveLength(0);
+      const backgroundRead = () =>
+        page.waitForResponse(
+          (response) =>
+            response.ok() &&
+            new URL(response.url()).pathname === "/api/v1/reviews",
+        );
+      const firstRead = backgroundRead();
       failReads = false;
+      await firstRead;
+      // By the following poll, the panel has processed the recovered read.
+      await backgroundRead();
+      await expect(retry).toBeVisible();
       holdBody = true;
       await body.fill(
         "New manuscript edit whose receipt is held during explicit Review retry.",
