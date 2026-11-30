@@ -19,12 +19,20 @@ async function fixture(page: Page, batchPreview = false) {
     session: string;
     instruction: string;
     history: string[];
+    engineId: string;
+    modelId: string;
   }[] = [];
+  const applies: { proposalId: string; scopeId?: string }[] = [];
   let held: (() => void) | undefined;
   await page.addInitScript(() => {
     localStorage.setItem(
       "scenesparrow.application-preferences",
-      JSON.stringify({ version: 1, saveMode: "off", saveDelaySeconds: 10 }),
+      JSON.stringify({
+        version: 1,
+        saveMode: "off",
+        saveDelaySeconds: 10,
+        agentDefault: { engineId: "codex", modelId: "fixture-model" },
+      }),
     );
     localStorage.setItem(
       "scenesparrow.workspace-panes",
@@ -39,6 +47,15 @@ async function fixture(page: Page, batchPreview = false) {
           label: "Codex",
           available: true,
           models: [{ id: "fixture-model", label: "Fixture model" }],
+        },
+        {
+          id: "deepseek",
+          label: "DeepSeek",
+          available: true,
+          models: [
+            { id: "deepseek-flash", label: "Flash" },
+            { id: "deepseek-v4-pro", label: "Pro" },
+          ],
         },
       ],
     }),
@@ -103,6 +120,8 @@ async function fixture(page: Page, batchPreview = false) {
           id: randomUUID(),
           requestId: body.requestId,
           createdAt: Date.now(),
+          engineId: body.engineId ?? session.engineId,
+          modelId: body.modelId ?? session.modelId,
           instruction: body.instruction,
           attachment: body.attachment,
           reply: "",
@@ -169,14 +188,16 @@ async function fixture(page: Page, batchPreview = false) {
         submitted.push({
           session: id,
           instruction: turn.instruction,
+          engineId: turn.engineId!,
+          modelId: turn.modelId!,
           history: session.turns
             .filter((t) => t.status === "completed")
             .map((t) => t.reply),
         });
         if (body.captureRequest === true)
           requests.set(turn.id, {
-            engineId: session.engineId,
-            modelId: session.modelId,
+            engineId: turn.engineId!,
+            modelId: turn.modelId!,
             instructions: "Synthetic application instructions 中文",
             text: JSON.stringify({
               instruction: turn.instruction,
@@ -197,38 +218,74 @@ async function fixture(page: Page, batchPreview = false) {
             sessionId: id,
             turnId,
             status: turn.status,
+            engineId: turn.engineId ?? session.engineId,
+            modelId: turn.modelId ?? session.modelId,
             request: requests.get(turn.id) ?? null,
           },
         });
       if (action === "apply") {
         const docPath = `/api/v1/markdown-projects/${projectId}/documents/${turn.context.kind}`;
         const doc = await (await page.request.get(docPath)).json();
-        const { proposalText } =
-          await import("../../packages/editor-ui/src/agent/context");
-        const text = proposalText(
-          { ...turn.context, session: {}, epoch: 0, text: doc.text },
-          turn.proposal!,
+        applies.push(body);
+        const prior = turn.applyResult?.appliedScopeIds ?? [];
+        const changes = turn.proposal!.batch!.changes.filter(
+          (change) =>
+            !prior.includes(change.scopeId) &&
+            (!body.scopeId || body.scopeId === change.scopeId),
         );
+        const scopes = turn.context.batch!.scopes;
+        const edits = changes
+          .map((change) => {
+            const scope = scopes.find((s) => s.id === change.scopeId)!;
+            const delta = turn
+              .proposal!.batch!.changes.filter((c) => prior.includes(c.scopeId))
+              .reduce((delta, c) => {
+                const earlier = scopes.find((s) => s.id === c.scopeId)!;
+                return (
+                  delta +
+                  (earlier.selection.range.end <= scope.selection.range.start
+                    ? Buffer.byteLength(c.text) -
+                      Buffer.byteLength(earlier.selection.quote)
+                    : 0)
+                );
+              }, 0);
+            return {
+              change,
+              scope,
+              start: scope.selection.range.start + delta,
+              end: scope.selection.range.end + delta,
+            };
+          })
+          .sort((a, b) => b.start - a.start);
+        let bytes = Buffer.from(doc.text);
+        for (const edit of edits)
+          bytes = Buffer.concat([
+            bytes.subarray(0, edit.start),
+            Buffer.from(edit.change.text),
+            bytes.subarray(edit.end),
+          ]);
         const saved = await page.request.post(docPath, {
-          data: { revision: doc.revision, text },
+          data: { revision: doc.revision, text: bytes.toString() },
         });
         expect(saved.ok()).toBe(true);
         const result = await saved.json();
-        for (const change of turn.proposal!.batch!.changes) {
-          const scope = turn.context.batch!.scopes.find(
-            (scope) => scope.id === change.scopeId,
-          )!;
+        for (const { scope } of edits) {
           for (const id of scope.commentIds)
             await page.request.post(`${docPath}/annotations`, {
               data: { action: "resolve", id },
             });
         }
-        turn.outcome = "applied";
+        const appliedScopeIds = [...prior, ...changes.map((c) => c.scopeId)];
+        const complete =
+          appliedScopeIds.length === turn.proposal!.batch!.changes.length;
+        if (complete) turn.outcome = "applied";
         turn.applyResult = {
           projectId: projectId!,
           kind: turn.context.kind,
           revision: result.revision,
           proposalId: turn.proposal!.id,
+          appliedScopeIds,
+          complete,
         };
         return route.fulfill({ json: turn.applyResult });
       }
@@ -333,6 +390,8 @@ async function fixture(page: Page, batchPreview = false) {
       owner = sessions.get(body.conversationId)!;
     const entry: AgentGeneration = {
       id: body.actionId,
+      engineId: "direct-api",
+      modelId: "actual-generation-model",
       kind: body.kind,
       instruction: body.brief,
       status: "completed",
@@ -355,6 +414,7 @@ async function fixture(page: Page, batchPreview = false) {
   return {
     sessions,
     submitted,
+    applies,
     waiting: () => !!held,
     release: () => held?.(),
   };
@@ -426,9 +486,9 @@ test("AWR-AC03 history survives refresh, reopens saved context and keeps project
     page.getByRole("button", { name: "Stop", exact: true }),
   ).toBeVisible();
   await expect.poll(state.waiting).toBe(true);
-  await page.getByRole("button", { name: "File", exact: true }).click();
+  await page.getByRole("button", { name: "Project", exact: true }).click();
   await page
-    .getByRole("menuitem", { name: "New manuscript", exact: true })
+    .getByRole("menuitem", { name: "New project", exact: true })
     .click();
   await expect
     .poll(() => new URL(page.url()).searchParams.get("project"))
@@ -470,7 +530,7 @@ test("AWR-AC04/12 unified generation, chronological results, compact history and
     .click();
   await expect(
     page.locator(".writing-view-switch button[aria-pressed=true]"),
-  ).toHaveText("Draft preview");
+  ).toHaveText("Manuscript");
   await expect(page.locator(".markdown-draft")).toContainText(
     "Generated draft 中文",
   );
@@ -576,11 +636,24 @@ test("MAI-AC05–06 / AWR-AC06/12 ordinary send captures the document notes and 
   expect(
     [...state.sessions.values()][0]!.turns[0]!.attachment.selection,
   ).toBeNull();
+  const pendingOwner = [...state.sessions.values()][0]!;
+  const pendingProposal = pendingOwner.turns[0]!.proposal;
+  await composer(page).fill("Keep this unsent draft");
+  await page
+    .getByRole("combobox", { name: "Provider and model", exact: true })
+    .selectOption(JSON.stringify(["deepseek", "deepseek-v4-pro"]));
+  await expect(composer(page)).toHaveValue("Keep this unsent draft");
+  await expect(page.locator(".agent-batch-summary")).toHaveText(
+    "2 applicable · 1 unresolved",
+  );
+  expect(pendingOwner.turns[0]!.proposal).toEqual(pendingProposal);
+  expect(state.sessions.size).toBe(1);
+
   await expect(page.locator(".agent-turn-context")).toHaveText(
     "Outline · 3 open comments",
   );
   await expect(
-    page.getByRole("button", { name: "Apply all", exact: true }),
+    page.getByRole("button", { name: "Apply remaining", exact: true }),
   ).toHaveCount(0);
   const review = page.getByRole("dialog", {
     name: "Review changes",
@@ -605,7 +678,7 @@ test("MAI-AC05–06 / AWR-AC06/12 ordinary send captures the document notes and 
       review.getByRole("button", { name: "Previous", exact: true }),
     ).toBeDisabled();
     await expect(
-      review.getByRole("button", { name: "Apply all", exact: true }),
+      review.getByRole("button", { name: "Apply this change", exact: true }),
     ).toHaveClass("primary-button");
     const bounds = await review.boundingBox();
     expect(bounds!.width).toBeGreaterThan(800);
@@ -621,13 +694,14 @@ test("MAI-AC05–06 / AWR-AC06/12 ordinary send captures the document notes and 
     ).toBeDisabled();
     await review.getByRole("button", { name: "Previous", exact: true }).click();
     if (width === 960) await page.keyboard.press("Escape");
-    else
-      await review.getByRole("button", { name: "Close", exact: true }).click();
+    else await page.mouse.click(2, 2);
     await expect(review).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Review changes", exact: true }),
     ).toBeFocused();
   }
+  await expect(composer(page)).toHaveValue("Keep this unsent draft");
+  expect(pendingOwner.turns[0]!.proposal).toEqual(pendingProposal);
   expect((await (await page.request.get(docPath)).json()).text).toBe(text);
   await expect(page.locator(".agent-pending-comments")).toHaveText(
     "Open comments: 3",
@@ -648,8 +722,38 @@ test("MAI-AC05–06 / AWR-AC06/12 ordinary send captures the document notes and 
   await page
     .getByRole("button", { name: "Review changes", exact: true })
     .click();
-  await review.getByRole("button", { name: "Apply all", exact: true }).click();
+  await review
+    .getByRole("button", { name: "Apply this change", exact: true })
+    .click();
+  await expect(
+    review.getByText("Change 1 of 1", { exact: true }),
+  ).toBeVisible();
+  expect(state.applies[0]).toEqual({
+    proposalId: pendingProposal!.id,
+    scopeId: pendingProposal!.batch!.changes[0]!.scopeId,
+  });
+  let partial = await (await page.request.get(docPath)).json();
+  expect(partial.text).toContain("Second detail");
+  expect(partial.text).toContain("The city wakes at dawn");
+  await page.reload();
+  await page
+    .locator(".writing-view-switch")
+    .getByRole("button", { name: "Outline", exact: true })
+    .click();
+  await page
+    .getByRole("button", { name: "Open assistant", exact: true })
+    .click();
+  await page
+    .getByRole("button", { name: "Review changes", exact: true })
+    .click();
+  await expect(
+    review.getByText("Change 1 of 1", { exact: true }),
+  ).toBeVisible();
+  await review
+    .getByRole("button", { name: "Apply remaining", exact: true })
+    .click();
   await expect(page.getByText("Applied", { exact: true })).toBeVisible();
+  expect(state.applies[1]).toEqual({ proposalId: pendingProposal!.id });
   await expect(page.locator(".agent-pending-comments")).toHaveText(
     "Open comments: 1",
   );
@@ -718,7 +822,7 @@ test("AWR-AC08 Ask waits for a question, keeps research read-only, and restores 
     "Manuscript · Read-only research",
   );
   await expect(
-    page.getByRole("button", { name: "Apply all", exact: true }),
+    page.getByRole("button", { name: "Apply remaining", exact: true }),
   ).toHaveCount(0);
   await send(page, "请用公开资料查证这句话的出处。");
   const citation = page.getByRole("link", {
@@ -910,6 +1014,15 @@ test("MAI-AC07–08 Web details show saved session and opt-in requests with copy
   expect(JSON.parse(await readFile((await file.path())!, "utf8"))).toEqual(
     owner,
   );
+  await page.mouse.click(2, 2);
+  await expect(dialog).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "History", exact: true }),
+  ).toBeFocused();
+  await openHistory(page);
+  await page
+    .getByRole("button", { name: "Session details", exact: true })
+    .click();
   await dialog.getByLabel("Details content").selectOption(owner.turns[0]!.id);
   await expect(
     dialog.getByText("JSON copied.", { exact: true }),
@@ -938,4 +1051,186 @@ test("MAI-AC07–08 Web details show saved session and opt-in requests with copy
   await expect(
     page.getByRole("button", { name: "History", exact: true }),
   ).toBeFocused();
+});
+
+test("WWP-AC01 explicit drafting commands share generation while questions stay chat", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  await page.goto("/");
+  await page
+    .locator(".writing-view-switch")
+    .getByRole("button", { name: "Outline", exact: true })
+    .click();
+  await page.locator("#markdown-outline-editor").fill("# Plan\n\n- Opening");
+  await composer(page).fill("嗯，那么根据大纲生成文稿吧。");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  const draft = page.getByRole("region", {
+    name: "Draft preview",
+    exact: true,
+  });
+  await expect(draft).toContainText("Generated draft 中文");
+  await page.screenshot({ path: "/tmp/wwp-draft-canvas-1280.png" });
+  expect(state.submitted).toHaveLength(0);
+  let owner = [...state.sessions.values()][0]!;
+  expect(owner.generations).toHaveLength(1);
+  expect(owner.generations[0]!.instruction).toBe(
+    "嗯，那么根据大纲生成文稿吧。",
+  );
+  await expect(page.locator(".agent-turn")).toContainText(
+    "actual-generation-model",
+  );
+  await expect(
+    page
+      .locator(".writing-view-switch")
+      .getByRole("button", { name: "Draft preview", exact: true }),
+  ).toHaveCount(0);
+  await draft
+    .getByRole("button", { name: "Back to manuscript", exact: true })
+    .click();
+  await expect(page.locator("#markdown-editor")).toHaveText("");
+  await page
+    .locator(".agent-turn")
+    .getByRole("button", { name: "Draft preview", exact: true })
+    .click();
+  await expect(draft).toContainText("Generated draft 中文");
+  await send(page, "如何根据大纲生成文稿？");
+  await expect.poll(() => state.submitted.length).toBe(1);
+  await send(
+    page,
+    "The phrase “根据大纲生成文稿” appears in the instructions.",
+  );
+  await expect.poll(() => state.submitted.length).toBe(2);
+  await send(page, "Please generate a manuscript from the outline.");
+  await expect
+    .poll(() => [...state.sessions.values()][0]!.generations.length)
+    .toBe(2);
+  expect(state.sessions.size).toBe(1);
+  expect(state.submitted).toHaveLength(2);
+});
+
+test("WWP-AC02 model switching keeps the conversation and freezes accepted turns and details", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  await page.goto("/");
+  await send(page, "Legacy context");
+  await expect(
+    page.getByText("Saved answer: Legacy context", { exact: true }),
+  ).toBeVisible();
+  const owner = [...state.sessions.values()][0]!;
+  delete owner.turns[0]!.engineId;
+  delete owner.turns[0]!.modelId;
+  let releaseRead!: () => void;
+  const readGate = new Promise<void>((resolve) => {
+    releaseRead = resolve;
+  });
+  await page.route(
+    `**/api/v1/markdown-projects/*/agent/sessions/${owner.id}`,
+    async (route) => {
+      if (route.request().method() === "GET") await readGate;
+      await route.fallback();
+    },
+  );
+  await page.reload();
+  const choice = page.getByRole("combobox", {
+    name: "Provider and model",
+    exact: true,
+  });
+  await choice.selectOption(JSON.stringify(["deepseek", "deepseek-flash"]));
+  releaseRead();
+  await expect(page.locator(".agent-instruction")).toHaveText("Legacy context");
+  await expect(choice).toHaveValue(
+    JSON.stringify(["deepseek", "deepseek-flash"]),
+  );
+  await send(page, "Wait in the original project");
+  await expect.poll(state.waiting).toBe(true);
+  await composer(page).fill("Newer unsent draft 中文");
+  await choice.selectOption(JSON.stringify(["deepseek", "deepseek-v4-pro"]));
+  await expect(composer(page)).toHaveValue("Newer unsent draft 中文");
+  await expect(page.locator(".agent-turn")).toHaveCount(2);
+  expect(state.sessions.size).toBe(1);
+  expect(owner.turns[1]!.modelId).toBe("deepseek-flash");
+  state.release();
+  await expect(
+    page.getByRole("button", { name: "Send", exact: true }),
+  ).toBeVisible();
+  await openHistory(page);
+  await page
+    .getByRole("checkbox", { name: "Capture requests for new messages" })
+    .check();
+  await page.getByRole("button", { name: "History", exact: true }).click();
+  await send(page, "Pro follow-up");
+  await expect(
+    page.getByText("Saved answer: Pro follow-up", { exact: true }),
+  ).toBeVisible();
+  expect(state.submitted[2]!.session).toBe(owner.id);
+  expect(state.submitted[2]!.modelId).toBe("deepseek-v4-pro");
+  expect(state.submitted[2]!.history).toContain("Saved answer: Legacy context");
+  expect(owner.title).toBe("Legacy context");
+  await page.reload();
+  await expect(choice).toHaveValue(
+    JSON.stringify(["deepseek", "deepseek-v4-pro"]),
+  );
+  await openHistory(page);
+  await page
+    .getByRole("button", { name: "Session details", exact: true })
+    .click();
+  const details = page.getByRole("dialog", { name: "Session details" });
+  const options = details.getByLabel("Details content");
+  await expect(options.locator("option").nth(1)).toContainText(
+    "codex · fixture-model",
+  );
+  await expect(options.locator("option").nth(2)).toContainText(
+    "deepseek · deepseek-flash",
+  );
+  await options.selectOption(owner.turns[2]!.id);
+  await expect(
+    details.getByLabel("Session JSON", { exact: true }),
+  ).toContainText("deepseek-v4-pro");
+  await details.getByRole("button", { name: "Close", exact: true }).click();
+  await page
+    .getByRole("button", { name: "New conversation", exact: true })
+    .click();
+  await expect(page.locator(".agent-turn")).toHaveCount(0);
+});
+
+test("WWP-AC06 Agent hover menus preserve the composer caret and explicit History focuses search", async ({
+  page,
+}) => {
+  await fixture(page);
+  await page.goto("/");
+  const input = composer(page);
+  await input.fill("Keep my unsent instruction 中文");
+  await input.focus();
+  const history = page.getByRole("button", { name: "History", exact: true });
+  await history.hover();
+  const search = page.getByRole("textbox", {
+    name: "Search conversations",
+    exact: true,
+  });
+  await expect(search).toBeVisible();
+  await expect(input).toBeFocused();
+  await search.hover();
+  await expect(input).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(search).toBeHidden();
+  await expect(input).toBeFocused();
+  await page.waitForTimeout(250);
+  await expect(search).toBeHidden();
+  await history.click();
+  await expect(search).toBeFocused();
+  await input.click();
+  await expect(search).toBeHidden();
+  await expect(input).toBeFocused();
+  await page.getByRole("button", { name: "Add action", exact: true }).hover();
+  const add = page.locator(".agent-add-menu");
+  await expect(add).toBeVisible();
+  await add
+    .getByRole("button", { name: "Write Draft from Outline", exact: true })
+    .hover();
+  await expect(input).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(add).toBeHidden();
+  await expect(input).toHaveValue("Keep my unsent instruction 中文");
 });

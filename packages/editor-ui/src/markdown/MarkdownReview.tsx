@@ -67,6 +67,9 @@ export function MarkdownReview({
       [kind]: typeof value === "function" ? value(current[kind]) : value,
     }));
   }
+  const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>(
+    {},
+  );
   const [busy, setBusy] = useState(false);
   const running = useRef(false);
   const notice = useNoticeOwner();
@@ -260,6 +263,57 @@ export function MarkdownReview({
           data-comment-status={comment.status}
         >
           <p>{comment.text}</p>
+          <details>
+            <summary>{t.markdownEditComment}</summary>
+            <label>
+              {t.markdownCommentText}
+              <textarea
+                value={commentDrafts[comment.id] ?? comment.text}
+                onChange={(event) =>
+                  setCommentDrafts((current) => ({
+                    ...current,
+                    [comment.id]: event.target.value,
+                  }))
+                }
+                onCompositionStart={() =>
+                  composition.composition(`comment:${comment.id}`, true)
+                }
+                onCompositionEnd={() =>
+                  composition.composition(`comment:${comment.id}`, false)
+                }
+                onBlur={() =>
+                  composition.blur(`comment:${comment.id}`, () =>
+                    composition.composition(`comment:${comment.id}`, false),
+                  )
+                }
+              />
+            </label>
+            <button
+              disabled={
+                busy ||
+                !(commentDrafts[comment.id] ?? comment.text).trim() ||
+                (commentDrafts[comment.id] ?? comment.text) === comment.text
+              }
+              onClick={() => {
+                const text = commentDrafts[comment.id] ?? comment.text;
+                void run(async () => {
+                  const captured = await prepare(kind, false);
+                  await change(
+                    {
+                      action: "edit",
+                      id: comment.id,
+                      revision: captured.revision,
+                      previousText: comment.text,
+                      text,
+                    },
+                    captured,
+                  );
+                });
+              }}
+            >
+              {t.markdownSave}
+            </button>
+          </details>
           <blockquote>{comment.anchor.quote}</blockquote>
           <p role="status">
             {comment.status === "resolved"

@@ -65,6 +65,9 @@ The [Markdown block controls and Agent review](markdown-agent-interaction.md)
 spec covers block selection, editing and locks, a compact Agent composer,
 document-width proposal review, and Web send details.
 
+The [writing workbench follow-up](writing-workbench-polish.md) covers one-step
+draft access, continuous model switching, per-change review and unified project controls.
+
 The [external writing Agent and Claudian port](external-writing-agent.md)
 spec covers the Web conversation, Agent settings, a Codex adapter, and guarded
 selection edits.

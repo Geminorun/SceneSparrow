@@ -117,6 +117,7 @@ export interface ExternalWritingClient {
     sessionId: string,
     turnId: string,
     proposalId: string,
+    scopeId?: string,
   ): Promise<AgentApplyResult>;
   stream(
     projectId: string,

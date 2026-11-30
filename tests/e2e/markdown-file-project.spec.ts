@@ -5,9 +5,9 @@ import { zip, zipEntries } from "../fixtures/documents.mjs";
 
 const editor = (page: Page) => page.locator("#markdown-editor");
 const fileMenuButton = (page: Page) =>
-  page.getByRole("button", { name: "File", exact: true });
+  page.getByRole("button", { name: "Project", exact: true });
 const fileMenu = (page: Page) =>
-  page.getByRole("menu", { name: "File", exact: true });
+  page.getByRole("menu", { name: "Project", exact: true });
 async function projectAction(page: Page, name: string) {
   await fileMenuButton(page).click();
   await fileMenu(page).getByRole("menuitem", { name, exact: true }).click();
@@ -78,13 +78,16 @@ async function closeSource(page: Page) {
 }
 
 async function openCommentTools(page: Page) {
-  const tools = page.locator(".agent-review-tools");
-  if (!(await tools.isVisible()))
-    await page
-      .getByRole("button", { name: "Open assistant", exact: true })
-      .click();
-  if ((await tools.getAttribute("open")) === null)
-    await tools.locator("summary").click();
+  await page.locator(".document-menu > summary").click();
+  await page
+    .getByRole("button", { name: "Manage comments", exact: true })
+    .click();
+}
+async function closeCommentTools(page: Page) {
+  await page
+    .getByRole("dialog", { name: "Manage comments", exact: true })
+    .getByRole("button", { name: "Close", exact: true })
+    .click();
 }
 
 test("@web-smoke MAW-AC01–02: restored chrome, panes, visual editing, local history and same-ID reopen", async ({
@@ -105,9 +108,9 @@ test("@web-smoke MAW-AC01–02: restored chrome, panes, visual editing, local hi
   await expect(page.locator(".workspace-ribbon")).toBeVisible();
   await expect(page.locator(".settings-trigger svg")).toBeVisible();
   await fileMenuButton(page).press("ArrowDown");
-  await expect(fileMenu(page).getByRole("menuitem")).toHaveCount(4);
+  await expect(fileMenu(page).getByRole("menuitem")).toHaveCount(5);
   await expect(
-    fileMenu(page).getByRole("menuitem", { name: "New manuscript" }),
+    fileMenu(page).getByRole("menuitem", { name: "New project" }),
   ).toBeFocused();
   const menuBox = await fileMenu(page).boundingBox();
   expect(menuBox!.x).toBeGreaterThanOrEqual(0);
@@ -125,7 +128,9 @@ test("@web-smoke MAW-AC01–02: restored chrome, panes, visual editing, local hi
   ).toBeFocused();
   await page.keyboard.press("ArrowDown");
   await expect(
-    formats.getByRole("menuitem", { name: "Project ZIP" }),
+    formats.getByRole("menuitem", {
+      name: "Manuscript and outline exchange ZIP",
+    }),
   ).toBeFocused();
   await page.keyboard.press("ArrowLeft");
   await expect(formats).toBeHidden();
@@ -196,7 +201,7 @@ test("@web-smoke MAW-AC01–02: restored chrome, panes, visual editing, local hi
   await expect(
     page.getByRole("separator", { name: "Resize navigator", exact: true }),
   ).toHaveAttribute("aria-valuenow", "360");
-  await projectAction(page, "New manuscript");
+  await projectAction(page, "New project");
   await expect(editor(page)).toHaveText("");
   await page.goto(`/?project=${importedId}`);
   await expect(editor(page)).toContainText("Final paragraph. Edited.");
@@ -333,7 +338,7 @@ test("MFP-AC03–05: held save and create acknowledgments retain newer typing, I
     await createHeld;
     await route.fulfill({ response });
   });
-  await projectAction(page, "New manuscript");
+  await projectAction(page, "New project");
   await createSeen;
   await editor(page).press("ControlOrMeta+End");
   await editor(page).pressSequentially(" while creating");
@@ -383,11 +388,11 @@ test("MFP-AC04: a real stale save retains local text and prevents project switch
   ).toBeVisible();
   await expect(editor(page)).toHaveText("local draft");
   expect(await exported(page)).toEqual(Buffer.from("local draft"));
-  await projectAction(page, "New manuscript");
+  await projectAction(page, "New project");
   await fileMenuButton(page).click();
   await expect(
     fileMenu(page).getByRole("menuitem", {
-      name: "New manuscript",
+      name: "New project",
       exact: true,
     }),
   ).toBeEnabled();
@@ -521,10 +526,13 @@ test("@web-smoke WFW-AC03: generate directly into the outline and review drafts 
   await manuscript(page);
   await expect(editor(page)).toHaveText("Original saved manuscript");
   await page
-    .locator(".writing-view-switch")
+    .locator(".agent-turn")
+    .last()
     .getByRole("button", { name: "Draft preview", exact: true })
     .click();
-  await preview.getByRole("button", { name: "Close", exact: true }).click();
+  await preview
+    .getByRole("button", { name: "Back to manuscript", exact: true })
+    .click();
   expect((await savedFile(page)).text).toBe("Original saved manuscript");
   await generateFromComposer(page, "draft");
   await preview.getByRole("button", { name: "Use Draft", exact: true }).click();
@@ -606,7 +614,7 @@ test("WFW-AC04: repeated clicks dispatch once, typing stays writable, conflicts 
   });
   await generateFromComposer(page, "draft");
   await expect.poll(() => submitted.length).toBe(3);
-  await projectAction(page, "New manuscript");
+  await projectAction(page, "New project");
   await expect(editor(page)).toHaveText("");
   release("# Late draft from previous project");
   await expect(
@@ -760,7 +768,9 @@ test("WFW-AC03: adoption waits for an in-flight save of exactly the captured tex
 async function packageFrom(page: Page) {
   const downloaded = page.waitForEvent("download");
   const formats = await openExportMenu(page);
-  await formats.getByRole("menuitem", { name: /^Project ZIP/ }).click();
+  await formats
+    .getByRole("menuitem", { name: /^Manuscript and outline exchange ZIP/ })
+    .click();
   return zipEntries(await readFile((await (await downloaded).path())!));
 }
 async function importPackage(page: Page, bytes: Buffer) {
@@ -923,7 +933,10 @@ test("WFW-AC05–06: save-and-download settles IME, and held application keeps n
   await editor(page).dispatchEvent("compositionstart");
   const download = page.waitForEvent("download");
   await formats
-    .getByRole("menuitem", { name: "Project ZIP (save first)", exact: true })
+    .getByRole("menuitem", {
+      name: "Manuscript and outline exchange ZIP (save first)",
+      exact: true,
+    })
     .dispatchEvent("click");
   await editor(page).fill("Settled 中文");
   await editor(page).dispatchEvent("compositionend");
@@ -1475,6 +1488,7 @@ test("@web-smoke MOR-AC04–05: a generated outline with unsupported syntax is e
   expect((await annotationsFile(page)).comments[0].anchor.quote).toBe(
     "中文目标",
   );
+  await closeCommentTools(page);
   await input.fill(visible.replace("中文目标", "Blocked"));
   await expect(input).toHaveValue(visible);
   const updated = visible
@@ -1569,7 +1583,9 @@ test("@web-smoke MOR-AC05: multi-block comments follow outline, survive edits an
   expect(state.comments[0].anchor.quote).toBe(
     "# Comment span\n\n- First target\n- Second target",
   );
+  await closeCommentTools(page);
   await manuscript(page);
+  await openCommentTools(page);
   await expect(page.locator(".markdown-comment")).toHaveCount(0);
   await page.reload();
   await outlineTab(page);
@@ -1577,11 +1593,13 @@ test("@web-smoke MOR-AC05: multi-block comments follow outline, survive edits an
   await expect(page.locator(".markdown-comment")).toContainText(
     "Clarify these beats",
   );
+  await closeCommentTools(page);
   await outlineEditor(page).locator("p").last().click();
   await outlineEditor(page).press("End");
   await outlineEditor(page).pressSequentially(" changed");
   await save(page);
   await expect(page.getByTestId("save-status")).toHaveText("Saved");
+  await openCommentTools(page);
   await page
     .locator(".markdown-comment")
     .getByRole("button", { name: "Show anchor", exact: true })
@@ -1594,6 +1612,7 @@ test("@web-smoke MOR-AC05: multi-block comments follow outline, survive edits an
   await input.fill("Only unrelated tail remains");
   await closeSource(page);
   await save(page);
+  await openCommentTools(page);
   await expect(page.locator(".markdown-comment")).toContainText(
     "Anchor needs repositioning",
   );
@@ -1751,7 +1770,9 @@ test("MOR-AC07: export flushes both captured buffers through an outstanding save
   await editor(page).fill("Captured manuscript");
   const formats = await openExportMenu(page);
   const downloaded = page.waitForEvent("download");
-  await formats.getByRole("menuitem", { name: /^Project ZIP/ }).click();
+  await formats
+    .getByRole("menuitem", { name: /^Manuscript and outline exchange ZIP/ })
+    .click();
   await expect(page.getByTestId("save-status")).toHaveText("Saved");
   expect((await outlineFile(page)).text).toBe("Earlier outline");
   release();
@@ -1895,7 +1916,9 @@ test("MOR-AC07: export aborts on a failed save or intervening edit and retains b
     await route.fulfill({ status: 409, json: { code: "MARKDOWN_CONFLICT" } });
   });
   let formats = await openExportMenu(page);
-  await formats.getByRole("menuitem", { name: /^Project ZIP/ }).click();
+  await formats
+    .getByRole("menuitem", { name: /^Manuscript and outline exchange ZIP/ })
+    .click();
   await expect(
     page.locator('[data-error-code="MARKDOWN_CONFLICT"]'),
   ).toBeVisible();
@@ -1921,7 +1944,9 @@ test("MOR-AC07: export aborts on a failed save or intervening edit and retains b
     await route.fulfill({ response });
   });
   formats = await openExportMenu(page);
-  await formats.getByRole("menuitem", { name: /^Project ZIP/ }).click();
+  await formats
+    .getByRole("menuitem", { name: /^Manuscript and outline exchange ZIP/ })
+    .click();
   await pending;
   await outlineTab(page);
   await outlineEditor(page).fill("Newer outline while exporting");
@@ -2431,3 +2456,420 @@ for (const kind of ["manuscript", "outline"] as const) {
     await expect(target.locator("h1")).toHaveText("保留标题");
   });
 }
+
+test("WWP-AC01 visible draft actions read locked outlines and preserve composer input", async ({
+  page,
+}) => {
+  let release!: (text: string) => void;
+  const held = new Promise<string>((resolve) => {
+    release = resolve;
+  });
+  const submitted = await mockWriting(page, () => held);
+  await page.goto("/");
+  await preferences(page, "off");
+  await outlineTab(page);
+  await outlineEditor(page).fill("# Locked plan\n\n- Opening");
+  await save(page);
+  await expect(page.getByTestId("save-status")).toHaveText("Saved");
+  const outline = await outlineFile(page);
+  const { sourceBlocks } =
+    await import("../../packages/editor-ui/src/markdown/source-projection");
+  const block = sourceBlocks(outline.text)[0]!;
+  const locked = await page.request.post(
+    `/api/v1/markdown-projects/${projectId(page)}/documents/outline/annotations`,
+    {
+      data: {
+        action: "lock",
+        revision: outline.revision,
+        ranges: [
+          {
+            start: Buffer.byteLength(outline.text.slice(0, block.start)),
+            end: Buffer.byteLength(outline.text.slice(0, block.end)),
+          },
+        ],
+      },
+    },
+  );
+  expect(locked.ok()).toBe(true);
+  await page.reload();
+  await outlineTab(page);
+  await expect(
+    outlineEditor(page).locator(".markdown-locked-block"),
+  ).toHaveCount(1);
+  const composer = page.getByRole("textbox", {
+    name: "Message to Agent",
+    exact: true,
+  });
+  await composer.fill("Unrelated unsent message 中文");
+  await page
+    .getByRole("button", { name: "Close assistant", exact: true })
+    .click();
+  const action = page.getByRole("button", {
+    name: "Write from outline",
+    exact: true,
+  });
+  await action.evaluate((button) => {
+    (button as HTMLButtonElement).click();
+    (button as HTMLButtonElement).click();
+  });
+  await expect.poll(() => submitted.length).toBe(1);
+  await expect(action).toBeDisabled();
+  await expect(
+    page
+      .locator(".manuscript-header")
+      .getByText("Generating… You can keep writing.", { exact: true }),
+  ).toBeVisible();
+  expect(submitted[0].brief).toBe("");
+  expect(submitted[0].outline).toBe(outline.text);
+  await manuscript(page);
+  release("# Draft from locked outline");
+  await page
+    .getByRole("button", { name: "Open assistant", exact: true })
+    .click();
+  await expect(composer).toHaveValue("Unrelated unsent message 中文");
+  await expect(page.locator("#markdown-editor")).toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "Draft preview", exact: true }),
+  ).not.toBeVisible();
+  await page
+    .locator(".agent-turn")
+    .getByRole("button", { name: "Draft preview", exact: true })
+    .click();
+  const draft = page.getByRole("region", {
+    name: "Draft preview",
+    exact: true,
+  });
+  await expect(draft).toContainText("Draft from locked outline");
+  await draft
+    .getByRole("button", { name: "Back to manuscript", exact: true })
+    .click();
+  await page
+    .getByRole("button", { name: "Write from outline", exact: true })
+    .click();
+  await expect.poll(() => submitted.length).toBe(2);
+  await expect(draft).toBeVisible();
+  await draft.getByRole("button", { name: "Use Draft", exact: true }).click();
+  await expect(editor(page)).toContainText("Draft from locked outline");
+  await expect(composer).toHaveValue("Unrelated unsent message 中文");
+});
+
+test("WWP-AC03–04: document menus lock all without a selection and source comments retain selection through IME", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await preferences(page, "off");
+  await editor(page).fill(
+    "# Manuscript\n\nFirst paragraph\n\nSecond paragraph",
+  );
+  await save(page);
+  await expect(page.getByTestId("save-status")).toHaveText("Saved");
+  const actions: any[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST" && request.url().endsWith("/annotations"))
+      actions.push(request.postDataJSON());
+  });
+  for (const kind of ["manuscript", "outline"] as const) {
+    if (kind === "outline") {
+      await outlineTab(page);
+      await outlineEditor(page).fill("# Outline\n\nFirst beat\n\nSecond beat");
+      await save(page);
+      await expect(page.getByTestId("save-status")).toHaveText("Saved");
+    }
+    await page.locator(".document-menu > summary").click();
+    await page
+      .getByRole("button", { name: "Lock all blocks", exact: true })
+      .click();
+    await expect(page.locator(".document-lock-state")).toHaveText(
+      "All blocks locked",
+    );
+    expect(actions.at(-1).action).toBe("lockAll");
+    expect(actions.at(-1).ranges).toBeUndefined();
+    expect((await annotationsFile(page, kind)).locks[0].anchors).toHaveLength(
+      3,
+    );
+    const raw = await source(page);
+    await raw.focus();
+    await raw.evaluate((node: HTMLTextAreaElement) => {
+      const start = node.value.indexOf("First");
+      node.setSelectionRange(start, start + 5);
+      node.dispatchEvent(new Event("select", { bubbles: true }));
+    });
+    await page
+      .getByRole("dialog", { name: "Markdown source", exact: true })
+      .getByRole("button", { name: "Unlock", exact: true })
+      .click();
+    await expect(page.locator(".document-lock-state")).toHaveText(
+      "Some blocks locked",
+    );
+    await page.locator(".document-menu > summary").click();
+    await page
+      .getByRole("button", { name: "Unlock all blocks", exact: true })
+      .click();
+    await expect(page.locator(".document-lock-state")).toHaveText(
+      "All blocks unlocked",
+    );
+  }
+  const raw = await source(page);
+  await raw.focus();
+  await raw.evaluate((node: HTMLTextAreaElement) => {
+    const start = node.value.indexOf("Second beat");
+    node.setSelectionRange(start, start + "Second beat".length);
+    node.dispatchEvent(new Event("select", { bubbles: true }));
+  });
+  const selected = await raw.evaluate((node: HTMLTextAreaElement) => [
+    node.selectionStart,
+    node.selectionEnd,
+  ]);
+  await raw.dispatchEvent("compositionstart");
+  await page
+    .getByRole("dialog", { name: "Markdown source", exact: true })
+    .getByRole("button", { name: "Comment on selection", exact: true })
+    .click();
+  const comments = page.getByRole("dialog", {
+    name: "Manage comments",
+    exact: true,
+  });
+  await expect(comments).not.toBeVisible();
+  await raw.dispatchEvent("compositionend");
+  await expect(comments).toBeVisible();
+  await page
+    .locator("#markdown-comment-composer")
+    .fill("Keep this source selection");
+  await comments
+    .getByRole("button", { name: "Comment on selection", exact: true })
+    .click();
+  await expect(comments.locator(".markdown-comment")).toContainText(
+    "Keep this source selection",
+  );
+  expect((await annotationsFile(page)).comments[0].anchor.quote).toBe(
+    "Second beat",
+  );
+  await closeCommentTools(page);
+  await expect(raw).toBeFocused();
+  expect(
+    await raw.evaluate((node: HTMLTextAreaElement) => [
+      node.selectionStart,
+      node.selectionEnd,
+    ]),
+  ).toEqual(selected);
+});
+
+test("WWP-AC06 menus hover without focus changes, cross to panels, and dismiss deliberately", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await editor(page).fill("Keep the caret here");
+  await editor(page).focus();
+  await fileMenuButton(page).hover();
+  await expect(fileMenu(page)).toBeVisible();
+  await expect(editor(page)).toBeFocused();
+  await fileMenu(page)
+    .getByRole("menuitem", { name: "Export", exact: true })
+    .hover();
+  const formats = page.getByRole("menu", { name: "Export", exact: true });
+  await expect(formats).toBeVisible();
+  await formats
+    .getByRole("menuitem", { name: "Remotion project", exact: true })
+    .hover();
+  await expect(formats).toBeVisible();
+  await expect(editor(page)).toBeFocused();
+  await page.screenshot({ path: "/tmp/wwp-project-menu.png" });
+  await page.keyboard.press("Escape");
+  await expect(fileMenu(page)).toBeHidden();
+  await expect(editor(page)).toBeFocused();
+  await page.waitForTimeout(250);
+  await expect(fileMenu(page)).toBeHidden();
+
+  await fileMenuButton(page).hover();
+  await expect(fileMenu(page)).toBeVisible();
+  await fileMenuButton(page).focus();
+  await page.keyboard.press("ArrowDown");
+  await expect(
+    fileMenu(page).getByRole("menuitem", {
+      name: "New project",
+      exact: true,
+    }),
+  ).toBeFocused();
+  await page.keyboard.press("End");
+  await page.keyboard.press("ArrowRight");
+  await expect(
+    formats.getByRole("menuitem", { name: "Markdown", exact: true }),
+  ).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(fileMenuButton(page)).toBeFocused();
+
+  await fileMenuButton(page).click();
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await expect(fileMenu(page)).toBeHidden();
+  await expect(
+    page.getByRole("dialog", { name: "Settings", exact: true }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await fileMenuButton(page).hover();
+  await expect(fileMenu(page)).toBeVisible();
+  await page.getByRole("button", { name: "Settings", exact: true }).focus();
+  await page.keyboard.press("Enter");
+  await expect(
+    page.getByRole("dialog", { name: "Settings", exact: true }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(
+    page.getByRole("dialog", { name: "Settings", exact: true }),
+  ).toBeHidden();
+  await page.keyboard.press("Escape");
+  await editor(page).focus();
+  await page.locator(".document-menu > summary").hover();
+  await expect(page.locator(".document-menu")).toHaveAttribute("open", "");
+  await page
+    .getByRole("button", { name: "Manage comments", exact: true })
+    .hover();
+  await expect(editor(page)).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".document-menu")).not.toHaveAttribute("open", "");
+  await editor(page).hover();
+  await expect(page.locator(".markdown-block-menu")).toHaveCount(0);
+});
+
+test("WWP-AC06 native backdrop preserves source and comment drafts and ignores drags from inside", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await preferences(page, "off");
+  const input = await source(page);
+  await input.fill("# Retained source\n\nUnsent document input 中文");
+  const dialog = page.getByRole("dialog", {
+    name: "Markdown source",
+    exact: true,
+  });
+  const box = (await input.boundingBox())!;
+  await page.mouse.move(box.x + 10, box.y + 10);
+  await page.mouse.down();
+  await page.mouse.move(2, 2);
+  await page.mouse.up();
+  await expect(dialog).toBeVisible();
+  const behind = (await page
+    .getByRole("button", { name: "Settings", exact: true })
+    .boundingBox())!;
+  await page.mouse.click(
+    behind.x + behind.width / 2,
+    behind.y + behind.height / 2,
+  );
+  await expect(dialog).toBeHidden();
+  await expect(editor(page)).toContainText("Unsent document input 中文");
+  await expect(page.getByRole("dialog", { name: "Settings" })).toBeHidden();
+  await source(page);
+  await expect(input).toHaveValue(
+    "# Retained source\n\nUnsent document input 中文",
+  );
+  await page.keyboard.press("Escape");
+  await openCommentTools(page);
+  const comments = page.getByRole("dialog", {
+    name: "Manage comments",
+    exact: true,
+  });
+  const note = comments.getByRole("textbox").first();
+  await note.fill("Unsent comment 中文");
+  await page.mouse.click(2, 2);
+  await expect(comments).toBeHidden();
+  await openCommentTools(page);
+  await expect(note).toHaveValue("Unsent comment 中文");
+  await closeCommentTools(page);
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page.mouse.click(2, 2);
+  await expect(page.getByRole("dialog", { name: "Settings" })).toBeHidden();
+  await expect(
+    page.getByRole("button", { name: "Settings", exact: true }),
+  ).toBeFocused();
+});
+
+test("WWP-AC07 contents rows retain duplicate heading positions and body list markers", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await preferences(page, "off");
+  const input = await source(page);
+  await input.fill(
+    "# Opening\n\n- Body bullet\n\n## Same title\n\nFirst passage\n\n## Same title\n\nSecond passage\n\n### Deep heading\n\nEnding",
+  );
+  await closeSource(page);
+  const contents = page.getByRole("navigation", {
+    name: "Contents",
+    exact: true,
+  });
+  const rows = contents.getByRole("button");
+  await expect(rows).toHaveText([
+    "Opening",
+    "Same title",
+    "Same title",
+    "Deep heading",
+  ]);
+  expect(
+    await contents
+      .locator("ul")
+      .evaluate((node) => getComputedStyle(node).listStyleType),
+  ).toBe("none");
+  expect(
+    await editor(page)
+      .locator("ul")
+      .evaluate((node) => getComputedStyle(node).listStyleType),
+  ).not.toBe("none");
+  expect(
+    await rows
+      .nth(3)
+      .evaluate((node) => getComputedStyle(node).paddingInlineStart),
+  ).toBe("28px");
+  await rows.nth(2).click({
+    position: { x: (await rows.nth(2).boundingBox())!.width - 5, y: 12 },
+  });
+  await expect(rows.nth(2)).toHaveAttribute("aria-current", "location");
+  expect(
+    await editor(page).evaluate((node) => {
+      const selection = window.getSelection();
+      return (
+        node.contains(selection?.anchorNode ?? null) &&
+        selection?.anchorNode?.parentElement?.closest("h2")?.nextElementSibling
+          ?.textContent
+      );
+    }),
+  ).toBe("Second passage");
+  await editor(page).locator("h1").click();
+  await expect(rows.first()).toHaveAttribute("aria-current", "location");
+  await page.screenshot({ path: "/tmp/wwp-contents.png" });
+});
+
+test.describe("touch command menus", () => {
+  test.use({ hasTouch: true, locale: "zh-CN" });
+  test("WWP-AC06/08 Chinese touch menus activate explicitly and native backdrop dismisses", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await expect(editor(page)).toBeVisible();
+    const trigger = page.getByRole("button", { name: "工程", exact: true });
+    const menu = page.getByRole("menu", { name: "工程", exact: true });
+    await trigger.dispatchEvent("pointerenter", { pointerType: "touch" });
+    await page.waitForTimeout(250);
+    await expect(menu).toBeHidden();
+    await trigger.tap();
+    await menu.getByRole("menuitem", { name: "导出", exact: true }).tap();
+    const formats = page.getByRole("menu", { name: "导出", exact: true });
+    await expect(
+      formats.getByRole("menuitem", {
+        name: "文稿与大纲交换 ZIP",
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(
+      formats.getByRole("menuitem", { name: "Remotion 工程", exact: true }),
+    ).toBeVisible();
+    await page.screenshot({ path: "/tmp/wwp-project-menu-zh-touch.png" });
+    await page.touchscreen.tap(600, 300);
+    await expect(menu).toBeHidden();
+    await trigger.tap();
+    await menu.getByRole("menuitem", { name: "打开视频", exact: true }).tap();
+    const video = page.locator("dialog.writing-dialog");
+    await expect(video).toBeVisible();
+    await page.touchscreen.tap(2, 2);
+    await expect(video).toHaveCount(0);
+    await expect(trigger).toBeFocused();
+  });
+});

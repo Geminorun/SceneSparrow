@@ -3691,6 +3691,16 @@
         {
           "type": "object",
           "additionalProperties": false,
+          "required": ["action", "revision", "locked"],
+          "properties": {
+            "action": { "type": "string", "enum": ["lockAll"] },
+            "revision": { "type": "string" },
+            "locked": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
           "required": ["action", "revision", "ranges", "locked"],
           "properties": {
             "action": { "type": "string", "enum": ["lockBlocks"] },
@@ -4032,6 +4042,12 @@
         },
         "captureRequest": {
           "type": "boolean"
+        },
+        "engineId": {
+          "type": "string"
+        },
+        "modelId": {
+          "type": "string"
         }
       }
     },
@@ -4131,6 +4147,12 @@
         },
         "createdAt": {
           "type": "integer"
+        },
+        "engineId": {
+          "type": "string"
+        },
+        "modelId": {
+          "type": "string"
         }
       }
     },
@@ -4189,6 +4211,7 @@
       "additionalProperties": false,
       "required": ["proposalId"],
       "properties": {
+        "scopeId": { "type": "string" },
         "proposalId": {
           "type": "string"
         }
@@ -4347,6 +4370,8 @@
       "additionalProperties": false,
       "required": ["projectId", "kind", "revision", "proposalId"],
       "properties": {
+        "appliedScopeIds": { "type": "array", "items": { "type": "string" } },
+        "complete": { "type": "boolean" },
         "projectId": {
           "type": "string"
         },
@@ -4447,6 +4472,12 @@
         },
         "createdAt": {
           "type": "integer"
+        },
+        "engineId": {
+          "type": "string"
+        },
+        "modelId": {
+          "type": "string"
         }
       }
     },
@@ -4880,6 +4911,12 @@
               "type": "null"
             }
           ]
+        },
+        "engineId": {
+          "type": "string"
+        },
+        "modelId": {
+          "type": "string"
         }
       }
     }

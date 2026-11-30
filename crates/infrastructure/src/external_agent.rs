@@ -16,12 +16,62 @@ fn selection(text: &str, selected: &AgentSelection) -> Result<std::ops::Range<us
     }
     Ok(start..end)
 }
+fn shifted_selection(
+    proposal: &AgentProposal,
+    applied: &[String],
+    selected: &AgentSelection,
+) -> Result<AgentSelection> {
+    let mut selected = selected.clone();
+    let batch = proposal
+        .context
+        .batch
+        .as_ref()
+        .ok_or("AGENT_OUTPUT_INVALID")?;
+    let mut delta = 0i64;
+    for change in &proposal
+        .batch
+        .as_ref()
+        .ok_or("AGENT_OUTPUT_INVALID")?
+        .changes
+    {
+        if !applied.contains(&change.scope_id) {
+            continue;
+        }
+        let scope = batch
+            .scopes
+            .iter()
+            .find(|s| s.id == change.scope_id)
+            .ok_or("AGENT_OUTPUT_INVALID")?;
+        if scope.selection.range.end <= selected.range.start {
+            delta += change.text.len() as i64 - scope.selection.quote.len() as i64;
+        } else if scope.selection.range.start < selected.range.end {
+            return Err("AGENT_OUTPUT_INVALID");
+        }
+    }
+    selected.range.start = selected
+        .range
+        .start
+        .checked_add(delta)
+        .ok_or("AGENT_OUTPUT_INVALID")?;
+    selected.range.end = selected
+        .range
+        .end
+        .checked_add(delta)
+        .ok_or("AGENT_OUTPUT_INVALID")?;
+    Ok(selected)
+}
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BatchReceipt {
     proposal: AgentProposal,
     document: MarkdownDocument,
     settled: bool,
+    #[serde(default)]
+    applied_scope_ids: Vec<String>,
+    #[serde(default)]
+    pending_scope_ids: Vec<String>,
+    #[serde(default)]
+    base_revision: Option<String>,
 }
 fn batch_context(text: &str, annotations: MarkdownAnnotations) -> AgentBatchContext {
     let comments: Vec<_> = annotations
@@ -131,6 +181,10 @@ impl MarkdownProjects {
         io(file.commit())
     }
     fn apply_batch_inner(&self, proposal: &AgentProposal) -> Result<MarkdownDocument> {
+        self.apply_batch_scopes_inner(proposal, None)
+            .map(|(document, _)| document)
+    }
+    fn batch_receipt(&self, proposal: &AgentProposal) -> Result<Option<BatchReceipt>> {
         if uuid::Uuid::parse_str(&proposal.id)
             .ok()
             .map(|v| v.to_string())
@@ -139,20 +193,103 @@ impl MarkdownProjects {
         {
             return Err("AGENT_PROPOSAL_STALE");
         }
+        let receipt: Option<BatchReceipt> = self.sidecar(
+            &proposal.context.project_id,
+            &format!("agent-apply-{}.json", proposal.id),
+        )?;
+        if receipt.as_ref().is_some_and(|r| r.proposal != *proposal) {
+            return Err("AGENT_PROPOSAL_STALE");
+        }
+        Ok(receipt)
+    }
+    fn batch_ids(proposal: &AgentProposal, receipt: &BatchReceipt) -> Vec<String> {
+        if receipt.settled && receipt.base_revision.is_none() {
+            // Older receipts represent one successful whole-proposal apply.
+            proposal
+                .batch
+                .as_ref()
+                .unwrap()
+                .changes
+                .iter()
+                .map(|c| c.scope_id.clone())
+                .collect()
+        } else {
+            receipt.applied_scope_ids.clone()
+        }
+    }
+    fn apply_batch_scopes_inner(
+        &self,
+        proposal: &AgentProposal,
+        chosen: Option<&str>,
+    ) -> Result<(MarkdownDocument, Vec<String>)> {
         let context = &proposal.context;
         let batch = proposal.batch.as_ref().ok_or("AGENT_OUTPUT_INVALID")?;
         let captured = context.batch.as_ref().ok_or("AGENT_OUTPUT_INVALID")?;
+        if chosen.is_some_and(|id| !batch.changes.iter().any(|c| c.scope_id == id)) {
+            return Err("AGENT_PROPOSAL_STALE");
+        }
         let name = format!("agent-apply-{}.json", proposal.id);
-        let receipt: Option<BatchReceipt> = self.sidecar(&context.project_id, &name)?;
-        if let Some(receipt) = &receipt {
-            if receipt.proposal != *proposal {
-                return Err("AGENT_PROPOSAL_STALE");
-            }
-            if receipt.settled {
-                return Ok(receipt.document.clone());
+        let mut previous = self.batch_receipt(proposal)?;
+        let doc = self.read_document_inner(&context.project_id, context.kind.clone())?;
+        if let Some(receipt) = previous.as_mut().filter(|r| !r.settled) {
+            let pending: Vec<_> = if receipt.base_revision.is_none() {
+                batch.changes.iter().map(|c| c.scope_id.clone()).collect()
+            } else {
+                receipt.pending_scope_ids.clone()
+            };
+            let comments = captured
+                .scopes
+                .iter()
+                .filter(|s| pending.contains(&s.id))
+                .flat_map(|s| &s.comment_ids)
+                .map(|id| {
+                    captured
+                        .comments
+                        .iter()
+                        .find(|c| c.id == *id)
+                        .cloned()
+                        .ok_or("AGENT_OUTPUT_INVALID")
+                })
+                .collect::<Result<Vec<_>>>()?;
+            if doc != receipt.document {
+                let expected_revision =
+                    receipt.base_revision.as_ref().or(context.revision.as_ref());
+                if doc.revision.as_ref() != expected_revision {
+                    return Err("MARKDOWN_CONFLICT");
+                }
+                // No Markdown write happened: the explicit current request supersedes the uncommitted target.
+                receipt.document = doc.clone();
+                receipt.pending_scope_ids.clear();
+                receipt.base_revision = doc.revision.clone();
+                receipt.settled = true;
+            } else {
+                self.check_agent_comments(&context.project_id, &comments, true)?;
+                receipt.applied_scope_ids.extend(pending);
+                receipt.pending_scope_ids.clear();
+                receipt.settled = true;
+                self.write_sidecar(&context.project_id, &name, receipt)?;
             }
         }
-        let doc = self.read_document_inner(&context.project_id, context.kind.clone())?;
+        let applied = previous
+            .as_ref()
+            .map(|r| Self::batch_ids(proposal, r))
+            .unwrap_or_default();
+        if chosen.is_some_and(|id| applied.iter().any(|done| done == id))
+            || applied.len() == batch.changes.len()
+        {
+            return Ok((previous.unwrap().document, applied));
+        }
+        let expected_revision = previous
+            .as_ref()
+            .map(|r| &r.document.revision)
+            .unwrap_or(&context.revision);
+        let expected_digest = previous
+            .as_ref()
+            .map(|r| digest(&r.document.text))
+            .unwrap_or(context.source_digest.clone());
+        if &doc.revision != expected_revision || digest(&doc.text) != expected_digest {
+            return Err("MARKDOWN_CONFLICT");
+        }
         let mut comments = vec![];
         let mut edits = vec![];
         let mut seen = std::collections::HashSet::new();
@@ -169,6 +306,10 @@ impl MarkdownProjects {
             {
                 return Err("AGENT_OUTPUT_INVALID");
             }
+            if applied.contains(&change.scope_id) || chosen.is_some_and(|id| id != change.scope_id)
+            {
+                continue;
+            }
             for id in &scope.comment_ids {
                 comments.push(
                     captured
@@ -179,68 +320,61 @@ impl MarkdownProjects {
                         .clone(),
                 );
             }
-            edits.push((scope, change));
+            let selected = shifted_selection(proposal, &applied, &scope.selection)?;
+            let range = selection(&doc.text, &selected)?;
+            self.agent_locks(&context.project_id, context.kind.clone(), &range)?;
+            edits.push((range, change));
         }
         if edits.is_empty() {
             return Err("AGENT_OUTPUT_INVALID");
         }
-        edits.sort_by_key(|(s, _)| s.selection.range.start);
-        if edits
-            .windows(2)
-            .any(|w| w[0].0.selection.range.end > w[1].0.selection.range.start)
-        {
+        edits.sort_by_key(|(range, _)| range.start);
+        if edits.windows(2).any(|w| w[0].0.end > w[1].0.start) {
             return Err("AGENT_OUTPUT_INVALID");
         }
-        let mut receipt = match receipt {
-            Some(receipt) => receipt,
-            None => {
-                if doc.revision != context.revision || digest(&doc.text) != context.source_digest {
-                    return Err("MARKDOWN_CONFLICT");
-                }
-                self.check_agent_comments(&context.project_id, &comments, false)?;
-                let mut text = doc.text.clone();
-                for (scope, change) in edits.iter().rev() {
-                    let range = selection(&doc.text, &scope.selection)?;
-                    self.agent_locks(&context.project_id, context.kind.clone(), &range)?;
-                    text.replace_range(range, &change.text);
-                }
-                let document = MarkdownDocument {
-                    project_id: context.project_id.clone(),
-                    kind: context.kind.clone(),
-                    revision: Some(digest(&text)),
-                    text,
-                };
-                let receipt = BatchReceipt {
-                    proposal: proposal.clone(),
-                    document,
-                    settled: false,
-                };
-                // Persist the exact target before the one Markdown write, so an acknowledgement gap is recoverable.
-                self.write_sidecar(&context.project_id, &name, &receipt)?;
-                receipt
-            }
-        };
-        if doc != receipt.document {
-            if doc.revision != context.revision || digest(&doc.text) != context.source_digest {
-                return Err("MARKDOWN_CONFLICT");
-            }
-            self.check_agent_comments(&context.project_id, &comments, false)?;
-            for (scope, _) in &edits {
-                let range = selection(&doc.text, &scope.selection)?;
-                self.agent_locks(&context.project_id, context.kind.clone(), &range)?;
-            }
-            self.save_document_inner(
-                &context.project_id,
-                context.kind.clone(),
-                context.revision.as_deref(),
-                receipt.document.text.clone(),
-                None,
-            )?;
+        self.check_agent_comments(&context.project_id, &comments, false)?;
+        let mut text = doc.text.clone();
+        for (range, change) in edits.iter().rev() {
+            text.replace_range(range.clone(), &change.text);
         }
+        let limit = if context.kind == MarkdownDocumentKind::Outline {
+            crate::markdown_projects::MAX_OUTLINE_BYTES
+        } else {
+            MAX_TEXT_BYTES
+        };
+        if text.len() > limit {
+            return Err("MARKDOWN_TEXT_INVALID");
+        }
+        self.protect(&context.project_id, &doc, &text)?;
+        let mut receipt = BatchReceipt {
+            proposal: proposal.clone(),
+            document: MarkdownDocument {
+                project_id: context.project_id.clone(),
+                kind: context.kind.clone(),
+                revision: Some(digest(&text)),
+                text,
+            },
+            settled: false,
+            applied_scope_ids: applied,
+            pending_scope_ids: edits.iter().map(|(_, c)| c.scope_id.clone()).collect(),
+            base_revision: doc.revision.clone(),
+        };
+        // Persist the server-owned target before the guarded write; recovery completes its comment disposition.
+        self.write_sidecar(&context.project_id, &name, &receipt)?;
+        self.save_document_inner(
+            &context.project_id,
+            context.kind.clone(),
+            receipt.base_revision.as_deref(),
+            receipt.document.text.clone(),
+            None,
+        )?;
         self.check_agent_comments(&context.project_id, &comments, true)?;
+        receipt
+            .applied_scope_ids
+            .append(&mut receipt.pending_scope_ids);
         receipt.settled = true;
         self.write_sidecar(&context.project_id, &name, &receipt)?;
-        Ok(receipt.document)
+        Ok((receipt.document, receipt.applied_scope_ids))
     }
     fn agent_locks(
         &self,
@@ -518,6 +652,20 @@ impl AgentDocuments for MarkdownProjects {
         })
     }
     fn recover_apply(&self, proposal: &AgentProposal) -> Result<Option<MarkdownDocument>> {
+        Ok(self
+            .apply_progress(proposal)?
+            .filter(|(_, ids)| {
+                proposal
+                    .batch
+                    .as_ref()
+                    .is_some_and(|b| ids.len() == b.changes.len())
+            })
+            .map(|(doc, _)| doc))
+    }
+    fn apply_progress(
+        &self,
+        proposal: &AgentProposal,
+    ) -> Result<Option<(MarkdownDocument, Vec<String>)>> {
         if proposal.context.research.is_some() {
             return Err("AGENT_CAPABILITY_DENIED");
         }
@@ -528,28 +676,51 @@ impl AgentDocuments for MarkdownProjects {
             .writer
             .lock()
             .map_err(|_| "MARKDOWN_STORAGE_UNAVAILABLE")?;
-        if uuid::Uuid::parse_str(&proposal.id)
-            .ok()
-            .map(|v| v.to_string())
-            .as_deref()
-            != Some(&proposal.id)
-        {
-            return Err("AGENT_PROPOSAL_STALE");
+        let Some(receipt) = self.batch_receipt(proposal)? else {
+            return Ok(None);
+        };
+        if !receipt.settled {
+            let live = self
+                .read_document_inner(&proposal.context.project_id, proposal.context.kind.clone())?;
+            if live != receipt.document {
+                if live.revision.as_ref() == receipt.base_revision.as_ref()
+                    && !receipt.applied_scope_ids.is_empty()
+                {
+                    return Ok(Some((live, receipt.applied_scope_ids)));
+                }
+                return Ok(None);
+            }
+            let id = receipt.pending_scope_ids.first().map(String::as_str);
+            // Resume only the recorded target, never the next unconfirmed scope.
+            let chosen = id.or_else(|| {
+                proposal
+                    .batch
+                    .as_ref()?
+                    .changes
+                    .first()
+                    .map(|c| c.scope_id.as_str())
+            });
+            return self.apply_batch_scopes_inner(proposal, chosen).map(Some);
         }
-        let receipt: Option<BatchReceipt> = self.sidecar(
-            &proposal.context.project_id,
-            &format!("agent-apply-{}.json", proposal.id),
-        )?;
-        if let Some(receipt) = receipt
-            && (receipt.settled
-                || self.read_document_inner(
-                    &proposal.context.project_id,
-                    proposal.context.kind.clone(),
-                )? == receipt.document)
-        {
-            return self.apply_batch_inner(proposal).map(Some);
+        let ids = Self::batch_ids(proposal, &receipt);
+        Ok(Some((receipt.document, ids)))
+    }
+    fn apply_scope(
+        &self,
+        proposal: &AgentProposal,
+        scope: Option<&str>,
+    ) -> Result<(MarkdownDocument, Vec<String>)> {
+        if proposal.batch.is_none() {
+            if scope.is_some() {
+                return Err("AGENT_PROPOSAL_STALE");
+            }
+            return self.apply(proposal).map(|doc| (doc, vec![]));
         }
-        Ok(None)
+        let _guard = self
+            .writer
+            .lock()
+            .map_err(|_| "MARKDOWN_STORAGE_UNAVAILABLE")?;
+        self.apply_batch_scopes_inner(proposal, scope)
     }
     fn apply(&self, proposal: &AgentProposal) -> Result<MarkdownDocument> {
         if proposal.context.research.is_some() {
@@ -797,6 +968,113 @@ mod conversation_tests {
         );
     }
     #[test]
+    fn wwp_ac02_actual_models_and_matching_payloads_survive_reopen_with_legacy_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(MarkdownProjects::open(root.path()).unwrap());
+        let project = store.create("Saved source".into()).unwrap();
+        let sessions = AgentSessions::new(store.clone(), Arc::new(Fixture));
+        let owner = sessions
+            .create(
+                &project.project_id,
+                AgentCreateSession {
+                    request_id: "create".into(),
+                    engine_id: "codex".into(),
+                    model_id: "legacy-model".into(),
+                },
+            )
+            .unwrap();
+        let request = AgentSendTurn {
+            request_id: "switched".into(),
+            instruction: "Question".into(),
+            capture_request: Some(true),
+            engine_id: Some("deepseek".into()),
+            model_id: Some("deepseek-v4-pro".into()),
+            attachment: AgentAttachment {
+                research: None,
+                kind: MarkdownDocumentKind::Manuscript,
+                revision: Some(project.revision.clone()),
+                source_digest: project.revision.clone(),
+                selection: None,
+                buffer: None,
+            },
+        };
+        let (turn, _) = sessions
+            .start(&project.project_id, &owner.id, request.clone())
+            .unwrap();
+        let payload = |model: &str| AgentRequestPayload {
+            engine_id: "deepseek".into(),
+            model_id: model.into(),
+            instructions: "Instructions".into(),
+            text: "Captured source".into(),
+        };
+        sessions
+            .emit(
+                &project.project_id,
+                &owner.id,
+                &turn.id,
+                AgentDelta::Request(payload("legacy-model")),
+            )
+            .unwrap();
+        assert!(
+            sessions
+                .request_details(&project.project_id, &owner.id, &turn.id)
+                .unwrap()
+                .request
+                .is_none()
+        );
+        sessions
+            .emit(
+                &project.project_id,
+                &owner.id,
+                &turn.id,
+                AgentDelta::Request(payload("deepseek-v4-pro")),
+            )
+            .unwrap();
+        sessions
+            .release_dispatch(&project.project_id, &owner.id, &turn.id)
+            .unwrap();
+        sessions
+            .finish(
+                &project.project_id,
+                &owner.id,
+                &turn.id,
+                Ok(AgentOutput {
+                    changes: None,
+                    replacement: None,
+                    reply: "Answer".into(),
+                }),
+            )
+            .unwrap();
+        drop(sessions);
+        let reopened = AgentSessions::new(store.clone(), Arc::new(Fixture));
+        let details = reopened
+            .request_details(&project.project_id, &owner.id, &turn.id)
+            .unwrap();
+        assert_eq!(details.engine_id.as_deref(), Some("deepseek"));
+        assert_eq!(details.model_id.as_deref(), Some("deepseek-v4-pro"));
+        assert_eq!(details.request, Some(payload("deepseek-v4-pro")));
+        assert!(
+            reopened
+                .start(&project.project_id, &owner.id, request)
+                .unwrap()
+                .1
+                .is_none()
+        );
+        drop(reopened);
+        let mut legacy = store
+            .load_conversation(&project.project_id, &owner.id)
+            .unwrap();
+        legacy.turns[0].engine_id = None;
+        legacy.turns[0].model_id = None;
+        store.save_conversation(&legacy).unwrap();
+        let reopened = AgentSessions::new(store, Arc::new(Fixture));
+        let details = reopened
+            .request_details(&project.project_id, &owner.id, &turn.id)
+            .unwrap();
+        assert_eq!(details.engine_id.as_deref(), Some("codex"));
+        assert_eq!(details.model_id.as_deref(), Some("legacy-model"));
+    }
+    #[test]
     fn mai_ac08_request_capture_is_opt_in_bounded_durable_and_does_not_fail_the_turn() {
         let root = tempfile::tempdir().unwrap();
         let store = Arc::new(MarkdownProjects::open(root.path()).unwrap());
@@ -821,6 +1099,8 @@ mod conversation_tests {
         let mut turns = vec![];
         for n in 0..19 {
             let request = AgentSendTurn {
+                engine_id: None,
+                model_id: None,
                 request_id: format!("turn-{n}"),
                 capture_request: if n == 0 { None } else { Some(true) },
                 instruction: "Question".into(),
@@ -951,6 +1231,8 @@ mod conversation_tests {
                 &project.project_id,
                 &owner.id,
                 AgentSendTurn {
+                    engine_id: None,
+                    model_id: None,
                     request_id: "capture-failure".into(),
                     capture_request: Some(true),
                     instruction: "Question again".into(),
@@ -1021,6 +1303,8 @@ mod conversation_tests {
             )
             .unwrap();
         let request = |id: &str| AgentSendTurn {
+            engine_id: None,
+            model_id: None,
             capture_request: None,
             request_id: id.into(),
             instruction: "First instruction 中文".into(),
@@ -1081,6 +1365,8 @@ mod conversation_tests {
                 &project.project_id,
                 &owner.id,
                 AgentGeneration {
+                    engine_id: None,
+                    model_id: None,
                     id: "generation".into(),
                     kind: AgentGenerationKind::Outline,
                     instruction: "Outline brief".into(),
@@ -1171,6 +1457,8 @@ mod conversation_tests {
                 project,
                 &owner.id,
                 AgentSendTurn {
+                    engine_id: None,
+                    model_id: None,
                     capture_request: None,
                     request_id: "discard-turn".into(),
                     instruction: "Discard this".into(),
@@ -1308,6 +1596,8 @@ mod batch_tests {
                 &doc.project_id,
                 &owner.id,
                 AgentSendTurn {
+                    engine_id: None,
+                    model_id: None,
                     capture_request: None,
                     request_id: "send".into(),
                     instruction: "Revise this draft".into(),
@@ -1364,6 +1654,382 @@ mod batch_tests {
             .turns
             .remove(0);
         (sessions, owner, turn)
+    }
+    #[test]
+    fn wwp_ac05_legacy_full_apply_receipt_stays_complete_and_retry_safe() {
+        let (_root, store, doc) = setup(MarkdownDocumentKind::Outline);
+        let (_sessions, _owner, turn) = start(store.clone(), &doc, "normal");
+        let proposal = turn.proposal.unwrap();
+        let applied = store.apply(&proposal).unwrap();
+        let name = format!("agent-apply-{}.json", proposal.id);
+        let mut receipt: serde_json::Value = store.sidecar(&doc.project_id, &name).unwrap();
+        for field in ["base_revision", "applied_scope_ids", "pending_scope_ids"] {
+            receipt.as_object_mut().unwrap().remove(field);
+        }
+        store
+            .write_sidecar(&doc.project_id, &name, &receipt)
+            .unwrap();
+        let recovered = store.apply_progress(&proposal).unwrap().unwrap();
+        assert_eq!(recovered.0, applied);
+        assert_eq!(
+            recovered.1.len(),
+            proposal.batch.as_ref().unwrap().changes.len()
+        );
+        store
+            .save_document(
+                &doc.project_id,
+                doc.kind.clone(),
+                applied.revision.as_deref(),
+                applied.text.replace("City", "Town"),
+            )
+            .unwrap();
+        assert_eq!(store.apply(&proposal).unwrap(), applied);
+    }
+    #[test]
+    fn wwp_ac05_scoped_apply_shifts_utf8_ranges_and_reopens_with_confirmed_progress() {
+        for kind in [
+            MarkdownDocumentKind::Manuscript,
+            MarkdownDocumentKind::Outline,
+        ] {
+            let (_root, store, doc) = setup(kind);
+            let (sessions, owner, turn) = start(store.clone(), &doc, "normal");
+            let proposal = turn.proposal.unwrap();
+            let changes = &proposal.batch.as_ref().unwrap().changes;
+            let first = sessions
+                .apply_scope(
+                    &doc.project_id,
+                    &owner.id,
+                    &turn.id,
+                    &proposal.id,
+                    Some(&changes[0].scope_id),
+                )
+                .unwrap();
+            assert_eq!(first.complete, Some(false));
+            assert_eq!(
+                first.applied_scope_ids,
+                Some(vec![changes[0].scope_id.clone()])
+            );
+            let live = store
+                .read_document(&doc.project_id, doc.kind.clone())
+                .unwrap();
+            assert!(live.text.contains("Revised 1 中文"));
+            assert!(live.text.contains("Second detail"));
+            assert_eq!(
+                store
+                    .annotations(&doc.project_id, doc.kind.clone())
+                    .unwrap()
+                    .comments
+                    .iter()
+                    .filter(|c| c.status == MarkdownCommentStatus::Resolved)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                sessions
+                    .apply_scope(
+                        &doc.project_id,
+                        &owner.id,
+                        &turn.id,
+                        &proposal.id,
+                        Some(&changes[0].scope_id)
+                    )
+                    .unwrap(),
+                first
+            );
+            sessions.close(&doc.project_id, &owner.id).unwrap();
+            drop(sessions);
+            let sessions = AgentSessions::new(store.clone(), Arc::new(Fixture));
+            let reopened = sessions.read(&doc.project_id, &owner.id).unwrap();
+            assert_eq!(reopened.turns[0].apply_result.as_ref(), Some(&first));
+            assert!(reopened.turns[0].outcome.is_none());
+            let second = sessions
+                .apply_scope(
+                    &doc.project_id,
+                    &owner.id,
+                    &turn.id,
+                    &proposal.id,
+                    Some(&changes[1].scope_id),
+                )
+                .unwrap();
+            assert_eq!(second.complete, Some(true));
+            let live = store
+                .read_document(&doc.project_id, doc.kind.clone())
+                .unwrap();
+            assert_eq!(
+                live.text,
+                doc.text
+                    .replace("First 中文", "Revised 1 中文")
+                    .replace("Second detail", "Revised 2 中文")
+            );
+            let notes = store
+                .annotations(&doc.project_id, doc.kind.clone())
+                .unwrap();
+            assert_eq!(
+                notes
+                    .comments
+                    .iter()
+                    .filter(|c| c.status == MarkdownCommentStatus::Open)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                notes
+                    .comments
+                    .iter()
+                    .find(|c| c.status == MarkdownCommentStatus::Open)
+                    .unwrap()
+                    .anchor
+                    .quote,
+                "Locked ending"
+            );
+        }
+    }
+    #[test]
+    fn wwp_ac05_unwritten_target_can_be_superseded_without_applying_or_checking_its_scope() {
+        let (_root, store, doc) = setup(MarkdownDocumentKind::Outline);
+        let (sessions, owner, turn) = start(store.clone(), &doc, "normal");
+        let proposal = turn.proposal.unwrap();
+        let changes = &proposal.batch.as_ref().unwrap().changes;
+        store.fail_before_commit.store(true, Ordering::Relaxed);
+        assert_eq!(
+            sessions
+                .apply_scope(
+                    &doc.project_id,
+                    &owner.id,
+                    &turn.id,
+                    &proposal.id,
+                    Some(&changes[0].scope_id)
+                )
+                .unwrap_err(),
+            "MARKDOWN_STORAGE_UNAVAILABLE"
+        );
+        store.fail_before_commit.store(false, Ordering::Relaxed);
+        let locks = store
+            .annotate(
+                &doc.project_id,
+                doc.kind.clone(),
+                MarkdownAnnotationAction::Lock {
+                    revision: doc.revision.clone().unwrap(),
+                    ranges: vec![range(&doc.text, "First 中文")],
+                },
+            )
+            .unwrap();
+        let first_lock = locks.locks.last().unwrap().id.clone();
+        assert_eq!(
+            sessions
+                .apply_scope(
+                    &doc.project_id,
+                    &owner.id,
+                    &turn.id,
+                    &proposal.id,
+                    Some(&changes[0].scope_id)
+                )
+                .unwrap_err(),
+            "MARKDOWN_LOCKED"
+        );
+        let result = sessions
+            .apply_scope(
+                &doc.project_id,
+                &owner.id,
+                &turn.id,
+                &proposal.id,
+                Some(&changes[1].scope_id),
+            )
+            .unwrap();
+        assert_eq!(
+            result.applied_scope_ids,
+            Some(vec![changes[1].scope_id.clone()])
+        );
+        assert_eq!(
+            store
+                .read_document(&doc.project_id, doc.kind.clone())
+                .unwrap()
+                .text,
+            doc.text.replace("Second detail", "Revised 2 中文")
+        );
+        assert_eq!(
+            sessions
+                .apply(&doc.project_id, &owner.id, &turn.id, &proposal.id)
+                .unwrap_err(),
+            "MARKDOWN_LOCKED"
+        );
+        store
+            .annotate(
+                &doc.project_id,
+                doc.kind.clone(),
+                MarkdownAnnotationAction::Unlock { id: first_lock },
+            )
+            .unwrap();
+        assert_eq!(
+            sessions
+                .apply(&doc.project_id, &owner.id, &turn.id, &proposal.id)
+                .unwrap()
+                .complete,
+            Some(true)
+        );
+    }
+    #[test]
+    fn wwp_ac05_partial_ack_gap_recovers_only_written_scope_and_can_discard_the_rest() {
+        let (_root, store, doc) = setup(MarkdownDocumentKind::Outline);
+        let (sessions, owner, turn) = start(store.clone(), &doc, "normal");
+        let proposal = turn.proposal.unwrap();
+        let chosen = &proposal.batch.as_ref().unwrap().changes[0].scope_id;
+        store.fail_before_commit.store(true, Ordering::Relaxed);
+        assert!(
+            sessions
+                .apply_scope(
+                    &doc.project_id,
+                    &owner.id,
+                    &turn.id,
+                    &proposal.id,
+                    Some(chosen)
+                )
+                .is_err()
+        );
+        store.fail_before_commit.store(false, Ordering::Relaxed);
+        let receipt: BatchReceipt = store
+            .sidecar::<Option<BatchReceipt>>(
+                &doc.project_id,
+                &format!("agent-apply-{}.json", proposal.id),
+            )
+            .unwrap()
+            .unwrap();
+        store
+            .save_document(
+                &doc.project_id,
+                doc.kind.clone(),
+                doc.revision.as_deref(),
+                receipt.document.text.clone(),
+            )
+            .unwrap();
+        // Read on the original process also repairs an acknowledgement gap.
+        let recovered = sessions.read(&doc.project_id, &owner.id).unwrap();
+        assert_eq!(
+            recovered.turns[0]
+                .apply_result
+                .as_ref()
+                .unwrap()
+                .applied_scope_ids,
+            Some(vec![chosen.clone()])
+        );
+        assert!(recovered.turns[0].outcome.is_none());
+        drop(sessions);
+        let sessions = AgentSessions::new(store.clone(), Arc::new(Fixture));
+        let restored = sessions.read(&doc.project_id, &owner.id).unwrap();
+        assert_eq!(
+            restored.turns[0].apply_result,
+            recovered.turns[0].apply_result
+        );
+        sessions
+            .conversation_action(
+                &doc.project_id,
+                &owner.id,
+                AgentConversationAction {
+                    action: AgentConversationActionAction::Discard,
+                    value: turn.id.clone(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            sessions
+                .apply(&doc.project_id, &owner.id, &turn.id, &proposal.id)
+                .unwrap_err(),
+            "AGENT_PROPOSAL_STALE"
+        );
+        assert_eq!(
+            store
+                .read_document(&doc.project_id, doc.kind.clone())
+                .unwrap(),
+            receipt.document
+        );
+        assert_eq!(
+            store
+                .annotations(&doc.project_id, doc.kind.clone())
+                .unwrap()
+                .comments
+                .iter()
+                .filter(|c| c.status == MarkdownCommentStatus::Resolved)
+                .count(),
+            1
+        );
+    }
+    #[test]
+    fn wwp_ac05_external_edit_preserves_remaining_proposal_and_comment_identity() {
+        for mutation in ["document", "comment"] {
+            let (_root, store, doc) = setup(MarkdownDocumentKind::Outline);
+            let (sessions, owner, turn) = start(store.clone(), &doc, "normal");
+            let proposal = turn.proposal.unwrap();
+            let changes = &proposal.batch.as_ref().unwrap().changes;
+            sessions
+                .apply_scope(
+                    &doc.project_id,
+                    &owner.id,
+                    &turn.id,
+                    &proposal.id,
+                    Some(&changes[0].scope_id),
+                )
+                .unwrap();
+            let live = store
+                .read_document(&doc.project_id, doc.kind.clone())
+                .unwrap();
+            if mutation == "document" {
+                store
+                    .save_document(
+                        &doc.project_id,
+                        doc.kind.clone(),
+                        live.revision.as_deref(),
+                        live.text.replace("City", "Town"),
+                    )
+                    .unwrap();
+            } else {
+                let comment = &proposal
+                    .context
+                    .batch
+                    .as_ref()
+                    .unwrap()
+                    .comments
+                    .iter()
+                    .find(|c| c.anchor.quote == "Second detail")
+                    .unwrap();
+                store
+                    .annotate(
+                        &doc.project_id,
+                        doc.kind.clone(),
+                        MarkdownAnnotationAction::Edit {
+                            id: comment.id.clone(),
+                            revision: live.revision.unwrap(),
+                            previous_text: comment.text.clone(),
+                            text: "New instruction".into(),
+                        },
+                    )
+                    .unwrap();
+            }
+            assert_eq!(
+                sessions
+                    .apply_scope(
+                        &doc.project_id,
+                        &owner.id,
+                        &turn.id,
+                        &proposal.id,
+                        Some(&changes[1].scope_id)
+                    )
+                    .unwrap_err(),
+                "MARKDOWN_CONFLICT"
+            );
+            let reopened = sessions.read(&doc.project_id, &owner.id).unwrap();
+            assert!(reopened.turns[0].outcome.is_none());
+            assert_eq!(reopened.turns[0].proposal.as_ref(), Some(&proposal));
+            assert_eq!(
+                store
+                    .annotations(&doc.project_id, doc.kind.clone())
+                    .unwrap()
+                    .comments
+                    .iter()
+                    .filter(|c| c.status == MarkdownCommentStatus::Resolved)
+                    .count(),
+                1
+            );
+        }
     }
     #[test]
     fn awr_ac06_questions_unknown_scopes_and_clarification_never_invent_edits() {

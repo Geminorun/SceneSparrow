@@ -152,10 +152,10 @@ test("EWA-AC01/04 selection proposal keeps its target across tabs and applies on
   await openReview(page);
   await Promise.all([
     page
-      .getByRole("button", { name: "Apply all", exact: true })
+      .getByRole("button", { name: "Apply this change", exact: true })
       .dispatchEvent("click"),
     page
-      .getByRole("button", { name: "Apply all", exact: true })
+      .getByRole("button", { name: "Apply this change", exact: true })
       .dispatchEvent("click"),
   ]);
   await expect(page.getByText("Applied", { exact: true })).toBeVisible();
@@ -184,7 +184,9 @@ test("EWA-AC02 local edits and late apply preserve input", async ({ page }) => {
   await page.keyboard.press("End");
   await page.keyboard.type(" Local change");
   await openReview(page);
-  await page.getByRole("button", { name: "Apply all", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Apply this change", exact: true })
+    .click();
   await expect(page.locator(".agent-turn")).toContainText(
     "The target document changed.",
   );
@@ -197,7 +199,9 @@ test("EWA-AC02 local edits and late apply preserve input", async ({ page }) => {
   await send(page, "Revise again");
   await hold(page, "holdApply");
   await openReview(page);
-  await page.getByRole("button", { name: "Apply all", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Apply this change", exact: true })
+    .click();
   await expect
     .poll(() =>
       page.evaluate(() => !!(window as any).agentFixture.releaseApply),
@@ -230,7 +234,7 @@ test("EWA-AC03 stopped streams ignore late proposals; caret questions and explic
   await release(page);
   await expect(page.getByText("Stopped", { exact: true })).toBeVisible();
   await expect(
-    page.getByRole("button", { name: "Apply all", exact: true }),
+    page.getByRole("button", { name: "Apply this change", exact: true }),
   ).toHaveCount(0);
   await expect(
     page.getByText("Authoritative final reply", { exact: true }),
@@ -245,7 +249,7 @@ test("EWA-AC03 stopped streams ignore late proposals; caret questions and explic
   expect(sends[0].body.requestId).not.toBe(sends[1].body.requestId);
 });
 
-test("EWA-AC05 global defaults, conversation model and changing engine start fresh sessions", async ({
+test("WWP-AC02 global defaults and model changes preserve the current session", async ({
   page,
 }) => {
   await setup(page);
@@ -268,19 +272,21 @@ test("EWA-AC05 global defaults, conversation model and changing engine start fre
   await page
     .getByRole("combobox", { name: "Provider and model" })
     .selectOption(JSON.stringify(["codex", "openai.gpt-5.4"]));
-  await expect(page.locator(".agent-turn")).toHaveCount(0);
+  await expect(page.locator(".agent-turn")).toHaveCount(1);
   await page
     .getByRole("combobox", { name: "Provider and model" })
     .selectOption(JSON.stringify(["codex", "openai.gpt-5.4-mini"]));
   await send(page, "New model question");
   await expect(
     page.getByText("Authoritative final reply", { exact: true }),
-  ).toBeVisible();
+  ).toHaveCount(2);
   const created = await calls(page, "create");
   expect(created.map((c) => [c.body.engineId, c.body.modelId])).toEqual([
     ["claude", "sonnet"],
-    ["codex", "openai.gpt-5.4-mini"],
   ]);
+  const sends = await calls(page, "send");
+  expect(sends[1].body.engineId).toBe("codex");
+  expect(sends[1].body.modelId).toBe("openai.gpt-5.4-mini");
   expect(await calls(page, "close")).toHaveLength(0);
 });
 
@@ -339,7 +345,9 @@ test("EWA-AC02 live locks reject Apply while keeping the proposal", async ({
     .click();
   await expect(page.locator(".markdown-lock-marker")).toHaveCount(1);
   await openReview(page);
-  await page.getByRole("button", { name: "Apply all", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Apply this change", exact: true })
+    .click();
   await expect(page.locator(".agent-turn")).toContainText(
     "Unlock protected blocks",
   );
@@ -378,15 +386,15 @@ test("EWA-AC03 changing projects preserves the conversation and fences a late st
   await hold(page, "hold");
   await send(page, "Revise old project");
   await expect(page.getByText("Partial reply", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "File", exact: true }).click();
+  await page.getByRole("button", { name: "Project", exact: true }).click();
   await page
-    .getByRole("menuitem", { name: "New manuscript", exact: true })
+    .getByRole("menuitem", { name: "New project", exact: true })
     .click();
   await expect(visual(page)).toHaveText("");
   await release(page);
   await expect(page.locator(".agent-turn")).toHaveCount(0);
   await expect(
-    page.getByRole("button", { name: "Apply all", exact: true }),
+    page.getByRole("button", { name: "Apply this change", exact: true }),
   ).toHaveCount(0);
   expect(await calls(page, "close")).toHaveLength(0);
 });
@@ -476,7 +484,9 @@ test("EWA-AC03 stopping a later turn does not strand an earlier Apply acknowledg
   ).toBeVisible();
   await hold(page, "holdApply");
   await openReview(page);
-  await page.getByRole("button", { name: "Apply all", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Apply this change", exact: true })
+    .click();
   await expect
     .poll(() =>
       page.evaluate(() => !!(window as any).agentFixture.releaseApply),
@@ -525,7 +535,7 @@ test("EWA-AC03 stopped ambiguous sends retain earlier cards' original session id
   await release(page, "releaseSend");
   await openReview(page);
   await page
-    .getByRole("button", { name: "Apply all", exact: true })
+    .getByRole("button", { name: "Apply this change", exact: true })
     .first()
     .click();
   await expect(page.locator(".agent-turn").first()).toContainText(
@@ -602,7 +612,9 @@ test("EWA-AC01/04 source selections preserve surrounding raw Markdown bytes", as
   );
   await send(page, "Revise this source selection");
   await openReview(page);
-  await page.getByRole("button", { name: "Apply all", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Apply this change", exact: true })
+    .click();
   await expect(page.getByText("Applied", { exact: true })).toBeVisible();
   const saved = await (
     await page.request.get(`/api/v1/markdown-projects/${project.projectId}`)

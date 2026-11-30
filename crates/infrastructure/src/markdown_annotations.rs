@@ -430,8 +430,42 @@ impl MarkdownProjects {
             }
         };
         // Validate both sidecars before any mutation so a failed response cannot conceal a successful write.
-        self.annotations_inner(id, kind.clone())?;
+        let annotations = self.annotations_inner(id, kind.clone())?;
         match action {
+            MarkdownAnnotationAction::LockAll { revision, locked } => {
+                check(&revision)?;
+                let mut data: Locks = self.sidecar(id, "locks.json")?;
+                let mut anchors = vec![];
+                if locked {
+                    if annotations
+                        .locks
+                        .iter()
+                        .flat_map(|lock| &lock.anchors)
+                        .any(|a| a.resolved_start.is_none() || a.resolved_end.is_none())
+                    {
+                        return Err("MARKDOWN_LOCK_CONFLICT");
+                    }
+                    let parsed = blocks(&doc.text);
+                    for block in &parsed {
+                        let value =
+                            anchor(&doc, &parsed, block.range.clone(), block.structure.clone())?;
+                        if locate(&doc.text, &revision, &parsed, &value, true).is_none() {
+                            return Err("MARKDOWN_LOCK_CONFLICT");
+                        }
+                        anchors.push(value);
+                    }
+                }
+                // Explicit unlock-all also removes detached locks of this document only.
+                data.locks.retain(|lock| lock.kind != kind);
+                if !anchors.is_empty() {
+                    data.locks.push(MarkdownLock {
+                        id: Uuid::new_v4().to_string(),
+                        kind: kind.clone(),
+                        anchors,
+                    });
+                }
+                self.write_sidecar(id, "locks.json", &data)?;
+            }
             MarkdownAnnotationAction::LockBlocks {
                 revision,
                 ranges,
@@ -706,6 +740,133 @@ mod tests {
                 },
             )
             .unwrap()
+    }
+    #[test]
+    fn wwp_ac04_lock_all_uses_all_server_blocks_and_unlocks_detached_same_kind_only() {
+        let root = tempfile::tempdir().unwrap();
+        let store = MarkdownProjects::open(root.path()).unwrap();
+        let text = (0..1100)
+            .map(|n| format!("Paragraph {n}\n\n"))
+            .collect::<String>();
+        let project = store.create(text.clone()).unwrap();
+        let outline = store
+            .save_document(
+                &project.project_id,
+                MarkdownDocumentKind::Outline,
+                None,
+                "# Outline\n\nKeep this".into(),
+            )
+            .unwrap();
+        store
+            .annotate(
+                &project.project_id,
+                outline.kind.clone(),
+                MarkdownAnnotationAction::LockAll {
+                    revision: outline.revision.unwrap(),
+                    locked: true,
+                },
+            )
+            .unwrap();
+        let locks = store
+            .annotate(
+                &project.project_id,
+                MarkdownDocumentKind::Manuscript,
+                MarkdownAnnotationAction::LockAll {
+                    revision: project.revision.clone(),
+                    locked: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            locks.locks.iter().map(|l| l.anchors.len()).sum::<usize>(),
+            1100
+        );
+        let first = &locks.locks[0].anchors[0];
+        let partial = store
+            .annotate(
+                &project.project_id,
+                MarkdownDocumentKind::Manuscript,
+                MarkdownAnnotationAction::LockBlocks {
+                    revision: project.revision.clone(),
+                    ranges: vec![MarkdownRange {
+                        start: first.resolved_start.unwrap(),
+                        end: first.resolved_end.unwrap(),
+                    }],
+                    locked: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            partial.locks.iter().map(|l| l.anchors.len()).sum::<usize>(),
+            1099
+        );
+        assert_eq!(
+            store
+                .annotate(
+                    &project.project_id,
+                    MarkdownDocumentKind::Manuscript,
+                    MarkdownAnnotationAction::LockAll {
+                        revision: "stale".into(),
+                        locked: false
+                    }
+                )
+                .unwrap_err(),
+            "MARKDOWN_CONFLICT"
+        );
+        // Simulate an external edit that detaches the persisted anchors.
+        std::fs::write(
+            store
+                .validated_directory(&project.project_id)
+                .unwrap()
+                .join("manuscript.md"),
+            "Replacement",
+        )
+        .unwrap();
+        let live = store
+            .read_document(&project.project_id, MarkdownDocumentKind::Manuscript)
+            .unwrap();
+        assert_eq!(
+            store
+                .annotate(
+                    &project.project_id,
+                    live.kind.clone(),
+                    MarkdownAnnotationAction::LockAll {
+                        revision: live.revision.clone().unwrap(),
+                        locked: true
+                    }
+                )
+                .unwrap_err(),
+            "MARKDOWN_LOCK_CONFLICT"
+        );
+        assert_eq!(
+            store
+                .annotations(&project.project_id, live.kind.clone())
+                .unwrap()
+                .locks
+                .iter()
+                .map(|lock| lock.anchors.len())
+                .sum::<usize>(),
+            1099
+        );
+        let unlocked = store
+            .annotate(
+                &project.project_id,
+                live.kind.clone(),
+                MarkdownAnnotationAction::LockAll {
+                    revision: live.revision.unwrap(),
+                    locked: false,
+                },
+            )
+            .unwrap();
+        assert!(unlocked.locks.is_empty());
+        assert_eq!(
+            store
+                .annotations(&project.project_id, MarkdownDocumentKind::Outline)
+                .unwrap()
+                .locks
+                .len(),
+            1
+        );
     }
     #[test]
     fn mai_ac02_partial_legacy_unlock_is_atomic_and_preserves_overlapping_anchors() {

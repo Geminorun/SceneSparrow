@@ -1,12 +1,9 @@
-import {
-  useEffect,
-  useRef,
-  useState,
-  useSyncExternalStore,
-  type ReactNode,
-} from "react";
+import { useCommandMenu } from "../ui/use-command-menu";
+import { useDialogBackdrop } from "../ui/use-dialog-backdrop";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import type {
+  AgentApplyResult,
   AgentContext,
   AgentConversationSummary,
   AgentGeneration,
@@ -25,10 +22,22 @@ import {
 } from "../feedback/NotificationPresenter";
 import { errorMessage } from "../feedback/notifications";
 import type { CompositionActions } from "../project-session/composition-actions";
-import { ExchangeComparison } from "../markdown/ExchangeComparison";
+import { reviewLines } from "./review-diff";
+import { trapDialogFocus } from "../ui/dialog-focus";
 import { agentAttachment, proposalText, type AgentCapture } from "./context";
 import { AgentSessionDetails } from "./AgentSessionDetails";
 import { conversationDefaults, type AgentCatalog } from "./catalog";
+
+function requestsDraft(text: string) {
+  return (
+    /^(?:嗯[，,\s]*)?(?:那么|那就)?[，,\s]*(?:请|帮我|请帮我)?(?:根据|按照|基于)大纲(?:生成|写出|写)(?:文稿|初稿|稿件)(?:吧)?[。！!]?$/u.test(
+      text.trim(),
+    ) ||
+    /^(?:please\s+)?(?:(?:write|generate|draft)\s+(?:(?:a|the)\s+)?(?:manuscript|draft)\s+(?:from|based on|using)|write from)\s+(?:the\s+)?outline[.!]?$/i.test(
+      text.trim(),
+    )
+  );
+}
 
 type Turn = {
   instruction: string;
@@ -44,6 +53,7 @@ type Turn = {
   proposal?: AgentProposal | undefined;
   outcome?: "applied" | "discarded" | undefined;
   applying?: boolean;
+  applyResult?: AgentApplyResult | undefined;
 };
 export function AgentConversation({
   client,
@@ -63,7 +73,8 @@ export function AgentConversation({
   jump,
   generate,
   openGeneration,
-  review,
+  draftAction,
+  generationBusy,
 }: {
   client: ExternalWritingClient | undefined;
   catalog: AgentCatalog;
@@ -82,7 +93,8 @@ export function AgentConversation({
     proposal: AgentProposal,
     sessionId: string,
     turnId: string,
-  ) => Promise<void>;
+    scopeId?: string,
+  ) => Promise<AgentApplyResult>;
   restoreCapture: (context: AgentContext) => AgentCapture;
   jump?: (context: AgentContext, selection: AgentSelection) => void;
   generate: (
@@ -91,7 +103,8 @@ export function AgentConversation({
     conversation: () => Promise<string>,
   ) => Promise<boolean>;
   openGeneration: (generation: AgentGeneration) => Promise<void>;
-  review?: ReactNode;
+  draftAction?: { current: (() => void) | null };
+  generationBusy?: (busy: boolean) => void;
 }) {
   const preferences = useSyncExternalStore(
     applicationPreferences.subscribe,
@@ -105,6 +118,7 @@ export function AgentConversation({
     engineId: string;
     modelId: string;
   } | null>(null);
+  const choiceEpoch = useRef(0);
   const choice = explicitChoice ?? defaults;
   const engine = catalog.engines.find((e) => e.id === choice.engineId);
   const model =
@@ -144,6 +158,7 @@ export function AgentConversation({
       if (dialog?.open) dialog.close();
     };
   }, [reviewTurn, active]);
+  const reviewBackdrop = useDialogBackdrop(dismissReview);
   const textRef = useRef(text);
   textRef.current = text;
   const draftEpoch = useRef(0),
@@ -159,6 +174,23 @@ export function AgentConversation({
     follow = useRef(true),
     historyMenu = useRef<HTMLDivElement>(null),
     historyTrigger = useRef<HTMLButtonElement>(null);
+  const moreMenu = useRef<HTMLDivElement>(null);
+  const historySearch = useRef<HTMLInputElement>(null);
+  const renameInput = useRef<HTMLInputElement>(null);
+  const focusHistory = useRef(false);
+  const historyHover = useCommandMenu(historyMenu, historyOpen, (open) => {
+    setHistoryOpen(open);
+  });
+  const moreHover = useCommandMenu(moreMenu, more, setMore);
+  useEffect(() => {
+    if (renaming) renameInput.current?.focus();
+  }, [renaming]);
+  useEffect(() => {
+    if (!historyOpen) return;
+    if (focusHistory.current) historySearch.current?.focus();
+    focusHistory.current = false;
+    void refreshHistory().catch(notice.report);
+  }, [historyOpen]);
   const notice = useNoticeOwner(),
     openSettings = useOpenSettings();
   const redraw = () => {
@@ -271,11 +303,12 @@ export function AgentConversation({
       }
     }
   }
-  async function load(id: string) {
+  async function load(id: string, preserveChoice = false) {
     if (!client) return;
     detach();
     setPendingGeneration(null);
     const identity = generation.current;
+    const selectedEpoch = choiceEpoch.current;
     setBusy(true);
     try {
       await client.conversationAction?.(projectId, id, {
@@ -288,7 +321,15 @@ export function AgentConversation({
       if (!mounted.current || generation.current !== identity) return;
       session.current = owner;
       setTitle(owner.title);
-      setChoice({ engineId: owner.engineId, modelId: owner.modelId });
+      if (!preserveChoice && choiceEpoch.current === selectedEpoch) {
+        const latest = [...owner.turns]
+          .reverse()
+          .find((turn) => turn.engineId && turn.modelId);
+        setChoice({
+          engineId: latest?.engineId ?? owner.engineId,
+          modelId: latest?.modelId ?? owner.modelId,
+        });
+      }
       const loaded: Turn[] = owner.turns.map((turn) => ({
         instruction: turn.instruction,
         createdAt: turn.createdAt,
@@ -301,6 +342,7 @@ export function AgentConversation({
         error: turn.errorCode ?? turn.applyError,
         proposal: turn.proposal ?? undefined,
         outcome: turn.outcome ?? undefined,
+        applyResult: turn.applyResult ?? undefined,
       }));
       setTurns(loaded);
       setGenerations(owner.generations);
@@ -341,16 +383,7 @@ export function AgentConversation({
     if (active && follow.current && transcript.current)
       transcript.current.scrollTop = transcript.current.scrollHeight;
   }, [turns, generations, active]);
-  useEffect(() => {
-    if (!historyOpen) return;
-    const close = (event: PointerEvent) => {
-      if (!historyMenu.current?.contains(event.target as Node))
-        setHistoryOpen(false);
-    };
-    window.addEventListener("pointerdown", close);
-    return () => window.removeEventListener("pointerdown", close);
-  }, [historyOpen]);
-  async function fresh(next: typeof choice | null = null) {
+  async function fresh() {
     detach();
     session.current = null;
     setBusy(false);
@@ -358,7 +391,7 @@ export function AgentConversation({
     setGenerations([]);
     setPendingGeneration(null);
     setTitle("");
-    setChoice(next);
+    setChoice(null);
     setHistoryOpen(false);
     await client?.conversationAction?.(projectId, "new", {
       action: "new",
@@ -385,15 +418,15 @@ export function AgentConversation({
       throw new ApiError("AGENT_CONTEXT_STALE");
     }
     session.current = created;
-    setChoice({ engineId: created.engineId, modelId: created.modelId });
     return created;
   }
   async function send(retry?: Turn) {
     if (
       running.current ||
       !client ||
-      !engine?.available ||
-      !model ||
+      ((!engine?.available || !model) &&
+        !composition.composing &&
+        !requestsDraft(retry?.instruction ?? textRef.current)) ||
       (!composition.composing &&
         !(retry?.instruction ?? textRef.current).trim())
     )
@@ -420,6 +453,11 @@ export function AgentConversation({
           if (!valid()) return;
           const instruction = retry?.instruction ?? textRef.current;
           if (!instruction.trim()) return;
+          if (!retry && requestsDraft(instruction)) {
+            await runGeneration("draft", undefined, true);
+            return;
+          }
+          if (!engine?.available || !model) return;
           const epoch = draftEpoch.current;
           turn = {
             instruction,
@@ -448,6 +486,8 @@ export function AgentConversation({
             requestId: crypto.randomUUID(),
             instruction,
             attachment,
+            engineId: engine.id,
+            modelId: model.id,
             ...(client.requestDetails &&
             applicationPreferences.getSnapshot().agentRequestCapture
               ? { captureRequest: true }
@@ -530,17 +570,29 @@ export function AgentConversation({
       setBusy(false);
     }
   }
-  async function runGeneration(kind: "outline" | "draft") {
-    if (running.current) return;
+  useEffect(() => {
+    if (draftAction)
+      draftAction.current = () => void runGeneration("draft", "");
+    return () => {
+      if (draftAction) draftAction.current = null;
+    };
+  });
+  async function runGeneration(
+    kind: "outline" | "draft",
+    suppliedBrief?: string,
+    reserved = false,
+  ) {
+    if (running.current && !reserved) return;
     const identity = generation.current;
     running.current = true;
     setBusy(true);
     setMore(false);
+    generationBusy?.(true);
     currentTurn.current = null;
     setPendingGeneration({
       id: `pending-${crypto.randomUUID()}`,
       kind,
-      instruction: textRef.current,
+      instruction: suppliedBrief ?? textRef.current,
       status: "running",
       text: "",
       errorCode: null,
@@ -553,7 +605,7 @@ export function AgentConversation({
         `agent:generation:${crypto.randomUUID()}`,
         async () => {
           if (!mounted.current || generation.current !== identity) return;
-          const brief = textRef.current,
+          const brief = suppliedBrief ?? textRef.current,
             epoch = draftEpoch.current;
           setPendingGeneration(
             (current) => current && { ...current, instruction: brief },
@@ -567,18 +619,18 @@ export function AgentConversation({
           const conversation = session.current;
           if (!conversation) throw new ApiError("AGENT_CONTEXT_STALE");
           if (mounted.current && generation.current === identity) {
-            if (epoch === draftEpoch.current) {
+            if (suppliedBrief === undefined && epoch === draftEpoch.current) {
               setText("");
               textRef.current = "";
             }
-            await load(conversation.id);
+            await load(conversation.id, true);
           }
         },
       );
     } catch (failure) {
       if (mounted.current && generation.current === identity) {
         notice.report(failure);
-        if (session.current) await load(session.current.id);
+        if (session.current) await load(session.current.id, true);
       }
     } finally {
       if (mounted.current && generation.current === identity) {
@@ -587,10 +639,51 @@ export function AgentConversation({
       }
       if (mounted.current && generation.current === identity)
         setPendingGeneration(null);
+      if (mounted.current) generationBusy?.(false);
       void refreshHistory().catch(notice.report);
     }
   }
-  function proposalControls(turn: Turn) {
+  function applyTurn(turn: Turn, scopeId?: string) {
+    if (turn.applying || !turn.sessionId || !turn.id) return;
+    turn.applying = true;
+    redraw();
+    void Promise.resolve()
+      .then(() => {
+        const capture = turn.proposal!.batch
+          ? restoreCapture(turn.proposal!.context)
+          : (turn.capture ?? restoreCapture(turn.proposal!.context));
+        if (!turn.proposal!.batch) proposalText(capture, turn.proposal!);
+        return apply(
+          capture,
+          turn.proposal!,
+          turn.sessionId!,
+          turn.id!,
+          scopeId,
+        );
+      })
+      .then((result) => {
+        turn.applyResult = result;
+        delete turn.capture;
+        delete turn.error;
+        if (result.complete !== false) {
+          turn.outcome = "applied";
+          dismissReview();
+        } else setChangeIndex(0);
+      })
+      .catch((failure) => {
+        turn.error = failure;
+        notice.report(failure);
+      })
+      .finally(() => {
+        turn.applying = false;
+        redraw();
+      });
+  }
+  function proposalControls(
+    turn: Turn,
+    scopeId?: string,
+    selected?: AgentSelection | null,
+  ) {
     return turn.outcome ? (
       <p role="status">
         {turn.outcome === "applied" ? t.agentApplied : t.agentDiscarded}
@@ -598,43 +691,7 @@ export function AgentConversation({
     ) : (
       <div className="agent-toolbar">
         <button
-          className={turn.proposal?.batch ? "primary-button" : undefined}
-          disabled={turn.applying}
-          onClick={() => {
-            if (turn.applying || !turn.sessionId || !turn.id) return;
-            turn.applying = true;
-            redraw();
-            void Promise.resolve()
-              .then(() => {
-                const capture =
-                  turn.capture ?? restoreCapture(turn.proposal!.context);
-                if (!turn.proposal!.batch)
-                  proposalText(capture, turn.proposal!);
-                return apply(
-                  capture,
-                  turn.proposal!,
-                  turn.sessionId!,
-                  turn.id!,
-                );
-              })
-              .then(() => {
-                turn.outcome = "applied";
-                delete turn.error;
-                setReviewTurn((current) => (current === turn ? null : current));
-              })
-              .catch((failure) => {
-                turn.error = failure;
-                notice.report(failure);
-              })
-              .finally(() => {
-                turn.applying = false;
-                redraw();
-              });
-          }}
-        >
-          {t.agentApplyAll}
-        </button>
-        <button
+          className="quiet-button"
           disabled={turn.applying}
           onClick={() =>
             void client
@@ -644,7 +701,7 @@ export function AgentConversation({
               })
               .then(() => {
                 turn.outcome = "discarded";
-                setReviewTurn((current) => (current === turn ? null : current));
+                dismissReview();
                 redraw();
               })
               .catch(notice.report)
@@ -652,6 +709,63 @@ export function AgentConversation({
         >
           {t.agentDiscard}
         </button>
+        {jump && selected && (
+          <button
+            className="quiet-button"
+            onClick={() => {
+              try {
+                // Leave the native top layer before focusing the original editor.
+                reviewDialog.current?.close();
+                setReviewTurn(null);
+                const appliedIds = turn.applyResult?.appliedScopeIds ?? [];
+                let delta = 0;
+                for (const done of turn.proposal!.batch?.changes ?? []) {
+                  if (!appliedIds.includes(done.scopeId)) continue;
+                  const original = turn.proposal!.context.batch?.scopes.find(
+                    (item) => item.id === done.scopeId,
+                  )?.selection;
+                  if (original && original.range.end <= selected.range.start)
+                    delta +=
+                      new TextEncoder().encode(done.text).length -
+                      new TextEncoder().encode(original.quote).length;
+                }
+                jump(
+                  {
+                    ...turn.proposal!.context,
+                    revision:
+                      turn.applyResult?.revision ??
+                      turn.proposal!.context.revision,
+                  },
+                  {
+                    ...selected,
+                    range: {
+                      start: selected.range.start + delta,
+                      end: selected.range.end + delta,
+                    },
+                  },
+                );
+              } catch (failure) {
+                notice.report(failure);
+              }
+            }}
+          >
+            {t.agentJumpOriginal}
+          </button>
+        )}
+        <div className="agent-review-main-actions">
+          {turn.proposal?.batch && (
+            <button disabled={turn.applying} onClick={() => applyTurn(turn)}>
+              {t.agentApplyRemaining}
+            </button>
+          )}
+          <button
+            className="primary-button"
+            disabled={turn.applying}
+            onClick={() => applyTurn(turn, scopeId)}
+          >
+            {t.agentApplyChange}
+          </button>
+        </div>
       </div>
     );
   }
@@ -665,6 +779,16 @@ export function AgentConversation({
       }),
     ),
   ].sort((a, b) => a.createdAt - b.createdAt);
+  const reviewChanges = reviewTurn?.proposal?.batch?.changes.filter(
+    (c) => !reviewTurn.applyResult?.appliedScopeIds?.includes(c.scopeId),
+  );
+  const reviewCount = reviewChanges?.length ?? 1;
+  const reviewChange = reviewChanges?.[Math.min(changeIndex, reviewCount - 1)];
+  const reviewScope = reviewTurn?.proposal?.context.batch?.scopes.find(
+    (scope) => scope.id === reviewChange?.scopeId,
+  );
+  const reviewSelection =
+    reviewScope?.selection ?? reviewTurn?.proposal?.context.selection;
   return (
     <div className="agent-conversation">
       {detailsSession && client?.requestDetails && (
@@ -683,14 +807,21 @@ export function AgentConversation({
       )}
       <header className="agent-heading">
         <strong title={title}>{title || t.agentConversation}</strong>
-        <div ref={historyMenu} className="agent-history-anchor">
+        <div
+          ref={historyMenu}
+          className="agent-history-anchor"
+          onPointerEnter={historyHover.onPointerEnter}
+          onPointerLeave={historyHover.onPointerLeave}
+          onPointerDown={historyHover.onPointerDown}
+        >
           <button
             ref={historyTrigger}
             className="quiet-button"
             aria-expanded={historyOpen}
             onClick={() => {
-              setHistoryOpen(!historyOpen);
-              void refreshHistory().catch(notice.report);
+              focusHistory.current = !historyOpen;
+              historyHover.setOpen(!historyOpen);
+              if (historyOpen) historyTrigger.current?.focus();
             }}
           >
             {t.agentHistory}
@@ -732,7 +863,7 @@ export function AgentConversation({
                 </>
               )}
               <input
-                autoFocus
+                ref={historySearch}
                 aria-label={t.agentHistorySearch}
                 placeholder={t.agentHistorySearch}
                 value={search}
@@ -766,7 +897,7 @@ export function AgentConversation({
                           }}
                         >
                           <input
-                            autoFocus
+                            ref={renameInput}
                             aria-label={t.agentRename}
                             value={rename}
                             onChange={(event) => setRename(event.target.value)}
@@ -990,6 +1121,11 @@ export function AgentConversation({
                   ? t.markdownGenerateOutline
                   : t.markdownGenerateDraft}
               </strong>
+              {entry.modelId && (
+                <p className="muted">
+                  {entry.engineId} · {entry.modelId}
+                </p>
+              )}
               {entry.instruction && (
                 <p className="agent-instruction">{entry.instruction}</p>
               )}
@@ -1029,12 +1165,6 @@ export function AgentConversation({
               )}
             </article>
           ) : null,
-        )}
-        {review && (
-          <details id="agent-review-tools" className="agent-review-tools">
-            <summary>{t.workspaceTab_review}</summary>
-            {review}
-          </details>
         )}
       </div>
       {!following && (
@@ -1131,12 +1261,18 @@ export function AgentConversation({
           }}
         />
         <div className="agent-toolbar agent-composer-toolbar">
-          <div className="agent-add-anchor">
+          <div
+            className="agent-add-anchor"
+            ref={moreMenu}
+            onPointerEnter={moreHover.onPointerEnter}
+            onPointerLeave={moreHover.onPointerLeave}
+            onPointerDown={moreHover.onPointerDown}
+          >
             <button
               className="quiet-button"
               aria-label={t.agentAdd}
               aria-expanded={more}
-              onClick={() => setMore(!more)}
+              onClick={() => moreHover.setOpen(!more)}
             >
               ＋
             </button>
@@ -1170,7 +1306,8 @@ export function AgentConversation({
                 string,
                 string,
               ];
-              void fresh({ engineId, modelId }).catch(notice.report);
+              choiceEpoch.current++;
+              setChoice({ engineId, modelId });
             }}
           >
             <optgroup label={t.markdownAiWriting}>
@@ -1216,7 +1353,10 @@ export function AgentConversation({
             <button onClick={() => void stop()}>{t.agentStop}</button>
           ) : (
             <button
-              disabled={!engine?.available || !model || !text.trim()}
+              disabled={
+                !text.trim() ||
+                ((!engine?.available || !model) && !requestsDraft(text))
+              }
               onClick={() => void send()}
             >
               {t.agentSend}
@@ -1228,7 +1368,9 @@ export function AgentConversation({
         createPortal(
           <dialog
             ref={reviewDialog}
+            {...reviewBackdrop}
             className="agent-review-dialog"
+            onKeyDown={(event) => trapDialogFocus(event, event.currentTarget)}
             aria-label={t.agentReviewChanges}
             onCancel={(event) => {
               event.preventDefault();
@@ -1245,6 +1387,31 @@ export function AgentConversation({
                     : t.manuscript}
                 </p>
               </div>
+              <nav
+                className="agent-review-navigation"
+                aria-label={t.agentChangeNavigation}
+              >
+                <button
+                  disabled={changeIndex === 0}
+                  onClick={() => setChangeIndex(changeIndex - 1)}
+                >
+                  {t.agentPreviousChange}
+                </button>
+                <span>
+                  {t.agentChangePosition
+                    .replace(
+                      "{current}",
+                      String(reviewCount ? changeIndex + 1 : 0),
+                    )
+                    .replace("{total}", String(reviewCount))}
+                </span>
+                <button
+                  disabled={changeIndex + 1 >= reviewCount}
+                  onClick={() => setChangeIndex(changeIndex + 1)}
+                >
+                  {t.agentNextChange}
+                </button>
+              </nav>
               <button
                 autoFocus
                 className="quiet-button"
@@ -1256,43 +1423,20 @@ export function AgentConversation({
             <div className="agent-review-body">
               {(() => {
                 const proposal = reviewTurn.proposal!;
-                const changes = proposal.batch?.changes;
-                const change = changes?.[changeIndex];
-                const scope = change
-                  ? proposal.context.batch?.scopes.find(
-                      (item) => item.id === change.scopeId,
-                    )
-                  : undefined;
-                const selection =
-                  scope?.selection ?? proposal.context.selection;
-                const count = changes?.length ?? 1;
+                const change = reviewChange;
+                const scope = reviewScope;
+                const selection = reviewSelection;
+                const count = reviewCount;
                 return (
                   <>
-                    <nav
-                      className="agent-review-navigation"
-                      aria-label={t.agentChangeNavigation}
-                    >
-                      <button
-                        disabled={changeIndex === 0}
-                        onClick={() => setChangeIndex(changeIndex - 1)}
-                      >
-                        {t.agentPreviousChange}
-                      </button>
-                      <span>
-                        {t.agentChangePosition
-                          .replace(
-                            "{current}",
-                            String(count ? changeIndex + 1 : 0),
-                          )
-                          .replace("{total}", String(count))}
-                      </span>
-                      <button
-                        disabled={changeIndex + 1 >= count}
-                        onClick={() => setChangeIndex(changeIndex + 1)}
-                      >
-                        {t.agentNextChange}
-                      </button>
-                    </nav>
+                    {selection && (
+                      <p className="agent-change-location">
+                        {selection.quote
+                          .split("\n")
+                          .find((line) => line.trim())
+                          ?.slice(0, 100)}
+                      </p>
+                    )}
                     {scope && (
                       <ul className="agent-batch-comments">
                         {scope.commentIds.map((id) => (
@@ -1307,32 +1451,29 @@ export function AgentConversation({
                       </ul>
                     )}
                     {count > 0 && (
-                      <ExchangeComparison
-                        current={selection?.quote ?? ""}
-                        returned={change?.text ?? proposal.text}
-                        t={t}
-                        labels={{
-                          original: t.agentBatchOriginal,
-                          proposed: t.agentBatchProposed,
-                        }}
-                      />
-                    )}
-                    {jump && selection && count > 0 && (
-                      <button
-                        className="quiet-button"
-                        onClick={() => {
-                          try {
-                            // Leave the native top layer before focusing the original editor.
-                            reviewDialog.current?.close();
-                            setReviewTurn(null);
-                            jump(proposal.context, selection);
-                          } catch (failure) {
-                            notice.report(failure);
-                          }
-                        }}
-                      >
-                        {t.agentJumpOriginal}
-                      </button>
+                      <div className="agent-document-diff">
+                        {reviewLines(
+                          selection?.quote ?? "",
+                          change?.text ?? proposal.text,
+                        ).map((line, index) => (
+                          <div
+                            key={index}
+                            className={`agent-diff-line agent-diff-${line.kind}`}
+                          >
+                            <span
+                              aria-hidden="true"
+                              className="agent-diff-sign"
+                            >
+                              {line.kind === "removed"
+                                ? "−"
+                                : line.kind === "added"
+                                  ? "+"
+                                  : " "}
+                            </span>
+                            <span>{line.text || "\u00a0"}</span>
+                          </div>
+                        ))}
+                      </div>
                     )}
                     {!!proposal.batch?.unresolved.length && (
                       <ul className="agent-batch-unresolved">
@@ -1356,10 +1497,15 @@ export function AgentConversation({
             </div>
             <footer className="agent-review-footer">
               {!!reviewTurn.error && (
-                <p role="status">{errorMessage(reviewTurn.error, t)}</p>
+                <p role="status" className="markdown-conflict">
+                  {errorMessage(reviewTurn.error, t)}
+                </p>
               )}
-              <p className="muted">{t.agentWholeProposal}</p>
-              {proposalControls(reviewTurn)}
+              {proposalControls(
+                reviewTurn,
+                reviewChange?.scopeId,
+                reviewSelection,
+              )}
             </footer>
           </dialog>,
           document.body,

@@ -1,3 +1,4 @@
+import { useDialogBackdrop } from "../ui/use-dialog-backdrop";
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type {
@@ -27,6 +28,9 @@ export function AgentSessionDetails({
   returnFocus: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const backdrop = useDialogBackdrop(() => {
+    dismiss();
+  });
   const [session, setSession] = useState<AgentSession | null>(null);
   const [copiedFor, setCopiedFor] = useState<string | null>(null);
   const [turnId, setTurnId] = useState("");
@@ -88,6 +92,7 @@ export function AgentSessionDetails({
   const json = value ? JSON.stringify(value, null, 2) : "";
   return createPortal(
     <dialog
+      {...backdrop}
       ref={dialog}
       className="agent-details-dialog"
       aria-label={t.agentSessionDetails}
@@ -113,7 +118,8 @@ export function AgentSessionDetails({
         <option value="">{t.agentSessionJson}</option>
         {session?.turns.map((turn, index) => (
           <option key={turn.id} value={turn.id}>
-            {index + 1} · {session.engineId} · {session.modelId} ·{" "}
+            {index + 1} · {turn.engineId ?? session.engineId} ·{" "}
+            {turn.modelId ?? session.modelId} ·{" "}
             {t[`agentStatus_${turn.status}`]} · {turn.instruction.slice(0, 60)}
           </option>
         ))}

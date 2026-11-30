@@ -35,11 +35,13 @@ export function HeadingNavigation({
   label,
   empty,
   onSelect,
+  selectionOffset,
 }: {
   text: string;
   label: string;
   empty: string;
   onSelect: (offset: number) => void;
+  selectionOffset: number;
 }) {
   const [outline, setOutline] = useState<{ text: string; headings: Heading[] }>(
     { text: "", headings: [] },
@@ -61,18 +63,23 @@ export function HeadingNavigation({
     const target = current.filter(matches)[occurrence];
     if (target) onSelect(target.offset);
   }
+  let selected = -1;
+  outline.headings.forEach((heading, index) => {
+    if (heading.offset <= selectionOffset) selected = index;
+  });
   return (
-    <nav aria-label={label}>
+    <nav className="heading-navigation" aria-label={label}>
       {outline.headings.length ? (
         <ul>
           {outline.headings.map((heading, index) => (
-            <li
-              key={index}
-              style={{
-                paddingInlineStart: `${(heading.depth - 1) * 0.75}rem`,
-              }}
-            >
-              <button onClick={() => select(heading)}>
+            <li key={index}>
+              <button
+                onClick={() => select(heading)}
+                aria-current={index === selected ? "location" : undefined}
+                style={{
+                  paddingInlineStart: `${0.5 + (heading.depth - 1) * 0.75}rem`,
+                }}
+              >
                 {heading.text || label}
               </button>
             </li>

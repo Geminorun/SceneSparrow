@@ -332,6 +332,8 @@ mod tests {
                 &project.project_id,
                 &owner.id,
                 AgentSendTurn {
+                    engine_id: None,
+                    model_id: None,
                     capture_request: None,
                     request_id: "ask".into(),
                     instruction: question.into(),

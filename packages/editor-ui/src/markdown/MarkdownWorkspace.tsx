@@ -46,6 +46,8 @@ import { trapDialogFocus } from "../ui/dialog-focus";
 import type { Editor } from "@tiptap/core";
 import { VideoProject } from "../video/VideoProject";
 import { MarkdownEditor } from "./MarkdownEditor";
+import { useCommandMenu } from "../ui/use-command-menu";
+import { useDialogBackdrop } from "../ui/use-dialog-backdrop";
 import { FileMenu } from "./FileMenu";
 import { MarkdownReview, type ReviewCapture } from "./MarkdownReview";
 import { protectsSource, emptyAnnotations } from "./annotations";
@@ -110,6 +112,9 @@ export function MarkdownWorkspace({
 }) {
   const client = platformClient.markdownProjects!;
   const [videoOpen, setVideoOpen] = useState(false);
+  const videoDrafts = useRef(new Map<string, string>());
+  const [videoExporting, setVideoExporting] = useState(false);
+  const videoExportRunning = useRef(false);
   const preferences = useSyncExternalStore(
     applicationPreferences.subscribe,
     applicationPreferences.getSnapshot,
@@ -179,10 +184,42 @@ export function MarkdownWorkspace({
   const [view, setView] = useState<
     "manuscript" | "outline" | "draft" | "exchange"
   >("manuscript");
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const draftAction = useRef<(() => void) | null>(null);
+  const [writingBusy, setWritingBusy] = useState(false);
   const settings = useRef<HTMLDialogElement>(null);
   const sourceDialog = useRef<HTMLDialogElement>(null);
+  const commentsDialog = useRef<HTMLDialogElement>(null);
+  const commentsTrigger = useRef<HTMLElement | null>(null);
+  const commentsSourceReturn = useRef<{
+    owner: Buffer;
+    start: number;
+    end: number;
+  } | null>(null);
+  const [commentsSelection, setCommentsSelection] = useState<{
+    ranges: MarkdownRange[];
+    range: MarkdownRange;
+    source: string;
+  } | null>(null);
+
+  const [commentsKind, setCommentsKind] =
+    useState<MarkdownDocumentKind>("manuscript");
+
   const sourceInput = useRef<HTMLTextAreaElement>(null);
   const documentMenu = useRef<HTMLDetailsElement>(null);
+  const [documentMenuOpen, setDocumentMenuOpen] = useState(false);
+  const documentHover = useCommandMenu(
+    documentMenu,
+    documentMenuOpen,
+    (open) => {
+      if (documentMenu.current) documentMenu.current.open = open;
+      setDocumentMenuOpen(open);
+    },
+  );
+  const commentsBackdrop = useDialogBackdrop(() => closeComments());
+  const sourceBackdrop = useDialogBackdrop(() => closeSource());
+  const settingsBackdrop = useDialogBackdrop(() => settings.current?.close());
   const [draft, setDraft] = useState<WritingDraft | null>(null);
   const draftRef = useRef<WritingDraft | null>(null);
   const [exchange, setExchange] = useState<ExchangeCandidate | null>(null);
@@ -241,6 +278,7 @@ export function MarkdownWorkspace({
     setExchange(null);
     setSeparateProject(null);
     setView("manuscript");
+    setWritingBusy(false);
     setSelections({ manuscript: null, outline: null });
     setAgentAttachment(null);
     setAnnotations({
@@ -603,21 +641,97 @@ export function MarkdownWorkspace({
         : null;
     setSelections((previous) => ({ ...previous, [kind]: selection }));
   }
+  function closeComments(restoreFocus = true) {
+    commentsDialog.current?.close();
+    const source = commentsSourceReturn.current;
+    commentsSourceReturn.current = null;
+    if (
+      restoreFocus &&
+      source &&
+      documentBufferFor(commentsKind) === source.owner
+    ) {
+      openSource();
+      sourceInput.current?.setSelectionRange(source.start, source.end);
+      if (sourceInput.current) selectSource(sourceInput.current, commentsKind);
+    } else if (restoreFocus && commentsTrigger.current?.isConnected)
+      commentsTrigger.current.focus();
+  }
   function showComments() {
-    if (sourceOpen.current) {
-      const kind = sourceKind.current;
-      const selection = selections[kind];
-      flushSync(() => closeSource(false));
-      setSelections((previous) => ({ ...previous, [kind]: selection }));
+    const kind = sourceOpen.current ? sourceKind.current : activeKind();
+    const owner = documentBufferFor(kind);
+    const selected = selections[kind];
+    commentsTrigger.current = document.activeElement as HTMLElement | null;
+    void composition
+      .run("show-comments", async () => {
+        if (!owner || documentBufferFor(kind) !== owner)
+          throw new ApiError("MARKDOWN_CONFLICT");
+        commentsSourceReturn.current =
+          sourceOpen.current && sourceInput.current
+            ? {
+                owner,
+                start: sourceInput.current.selectionStart,
+                end: sourceInput.current.selectionEnd,
+              }
+            : null;
+        flushSync(() => {
+          if (sourceOpen.current) closeSource(false);
+          setCommentsKind(kind);
+          setCommentsSelection(selected ?? null);
+          setSelections((previous) => ({ ...previous, [kind]: selected }));
+        });
+        if (documentMenu.current) documentMenu.current.open = false;
+        commentsDialog.current?.showModal();
+        document.getElementById("markdown-comment-composer")?.focus();
+      })
+      .catch(notice.report);
+  }
+  function lockAll(kind: MarkdownDocumentKind, locked: boolean) {
+    const owner = documentBufferFor(kind);
+    void composition
+      .run(`lock-all:${kind}`, async () => {
+        if (!owner || documentBufferFor(kind) !== owner)
+          throw new ApiError("MARKDOWN_CONFLICT");
+        const capture = await prepareReview(kind, locked);
+        validateReview(capture);
+        const data = await client.annotate(capture.projectId, kind, {
+          action: "lockAll",
+          revision: capture.revision,
+          locked,
+        });
+        if (documentBufferFor(kind) === capture.session) annotated(kind, data);
+      })
+      .catch(notice.report);
+  }
+  function aggregateLocks(kind: MarkdownDocumentKind) {
+    const locks = annotations[kind].locks;
+    if (locks.some((l) => l.anchors.some((a) => a.resolvedStart === null)))
+      return t.markdownLocksNeedReview;
+    if (!locks.length) return t.markdownAllUnlocked;
+    const source = documentBufferFor(kind)?.text ?? "";
+    const blocks = sourceBlocks(source);
+    const lockedRanges = new Set(
+      locks.flatMap((lock) =>
+        lock.anchors.map((a) => `${a.resolvedStart}:${a.resolvedEnd}`),
+      ),
+    );
+    const boundaries = [
+      ...new Set(blocks.flatMap((b) => [b.start, b.end])),
+    ].sort((a, b) => a - b);
+    const offsets = new Map<number, number>();
+    let cursor = 0,
+      bytes = 0;
+    // Encode each source interval once, including nested block boundaries.
+    for (const boundary of boundaries) {
+      bytes += new TextEncoder().encode(source.slice(cursor, boundary)).length;
+      offsets.set(boundary, bytes);
+      cursor = boundary;
     }
-    pane.open("review");
-    requestAnimationFrame(() => {
-      const tools = document.getElementById(
-        "agent-review-tools",
-      ) as HTMLDetailsElement | null;
-      if (tools) tools.open = true;
-      document.getElementById("markdown-comment-composer")?.focus();
-    });
+    return blocks.length &&
+      blocks.every((b) =>
+        lockedRanges.has(`${offsets.get(b.start)}:${offsets.get(b.end)}`),
+      )
+      ? t.markdownAllLocked
+      : t.markdownSomeLocked;
   }
   function sourceField(kind: MarkdownDocumentKind, dialog = false) {
     const scope = dialog ? "source" : `source:${kind}`;
@@ -991,6 +1105,7 @@ export function MarkdownWorkspace({
     brief: string,
     conversation: () => Promise<string>,
   ) {
+    const originView = view;
     const context = await prepareWriting(kind);
     if (
       kind === "outline" &&
@@ -1030,7 +1145,7 @@ export function MarkdownWorkspace({
     else {
       draftRef.current = candidate;
       setDraft(candidate);
-      setView("draft");
+      if (viewRef.current === originView) setView("draft");
     }
     return true;
   }
@@ -1115,7 +1230,10 @@ export function MarkdownWorkspace({
     proposal: AgentProposal,
     sessionId: string,
     turnId: string,
+    scopeId?: string,
   ) {
+    let appliedResult:
+      import("@scenesparrow/contracts").AgentApplyResult | undefined;
     const delivered = await composition.run(
       `agent:apply:${proposal.id}`,
       async () => {
@@ -1138,8 +1256,15 @@ export function MarkdownWorkspace({
         current.saving = true;
         redraw();
         const pending = platformClient
-          .agent!.apply(capture.projectId, sessionId, turnId, proposal.id)
+          .agent!.apply(
+            capture.projectId,
+            sessionId,
+            turnId,
+            proposal.id,
+            scopeId,
+          )
           .then(async (result) => {
+            appliedResult = result;
             const saved = proposal.batch
               ? await client.readDocument(capture.projectId, capture.kind)
               : null;
@@ -1177,7 +1302,9 @@ export function MarkdownWorkspace({
         await pending;
       },
     );
-    if (delivered === false) throw new ApiError("AGENT_CONTEXT_STALE");
+    if (delivered === false || !appliedResult)
+      throw new ApiError("AGENT_CONTEXT_STALE");
+    return appliedResult;
   }
   function same(captured: Buffer | null, epoch: number | undefined) {
     if (buffer.current !== captured || captured?.epoch !== epoch)
@@ -1269,6 +1396,36 @@ export function MarkdownWorkspace({
     link.download = name;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  async function downloadVideo() {
+    const captured = buffer.current;
+    const api = platformClient.videoProjects;
+    if (!captured || !api || videoExportRunning.current) return;
+    videoExportRunning.current = true;
+    setVideoExporting(true);
+    try {
+      const projectId = captured.project.projectId;
+      const video = await api.read(projectId);
+      if (buffer.current !== captured) return;
+      if (!video) {
+        setVideoOpen(true);
+        return;
+      }
+      if (video.projectId !== projectId)
+        throw new ApiError("AGENT_CONTEXT_INVALID");
+      const bytes = await api.bytes(projectId, video.revision, "export");
+      if (buffer.current !== captured) return;
+      deliver(
+        bytes as Uint8Array<ArrayBuffer>,
+        "scenesparrow-video.zip",
+        "application/zip",
+      );
+    } catch (failure) {
+      notice.report(failure);
+    } finally {
+      videoExportRunning.current = false;
+      setVideoExporting(false);
+    }
   }
   async function downloadProject() {
     if (exchangeRunning.current) return;
@@ -1462,6 +1619,12 @@ export function MarkdownWorkspace({
             projectId={current.project.projectId}
             client={platformClient}
             t={t}
+            initialInstruction={
+              videoDrafts.current.get(current.project.projectId) ?? ""
+            }
+            instructionChanged={(value) =>
+              videoDrafts.current.set(current.project.projectId, value)
+            }
             close={() => setVideoOpen(false)}
           />
         ) : null}
@@ -1481,16 +1644,17 @@ export function MarkdownWorkspace({
         <header className="workspace-header">
           <div className="workspace-brand">{t.appName}</div>
           <div className="workspace-actions">
-            {platformClient.videoProjects && current ? (
-              <button
-                className="quiet-button"
-                onClick={() => setVideoOpen(true)}
-              >
-                {t.videoProject}
-              </button>
-            ) : null}
             <FileMenu
               t={t}
+              openVideo={{
+                disabled: !platformClient.videoProjects || !current,
+                run: () => setVideoOpen(true),
+              }}
+              exportVideo={{
+                disabled:
+                  !platformClient.videoProjects || !current || videoExporting,
+                run: () => void downloadVideo(),
+              }}
               create={{
                 disabled: loading || busy,
                 run: () => void open(async () => ""),
@@ -1582,6 +1746,10 @@ export function MarkdownWorkspace({
                       text={view === "outline" ? outlineText : current.text}
                       label={t.workspaceTab_structure}
                       empty={t.noHeadings}
+                      selectionOffset={utf16Offset(
+                        activeBuffer?.text ?? "",
+                        selections[activeKind()]?.range.start ?? 0,
+                      )}
                       onSelect={(offset) => {
                         if (view === "outline") {
                           const outline = outlineEditor.current;
@@ -1760,66 +1928,9 @@ export function MarkdownWorkspace({
                                 .run();
                           }}
                           generate={generateInConversation}
+                          draftAction={draftAction}
+                          generationBusy={setWritingBusy}
                           openGeneration={openGeneration}
-                          review={
-                            <MarkdownReview
-                              key={current.project.projectId}
-                              client={platformClient}
-                              t={t}
-                              kind={activeKind()}
-                              annotations={annotations[activeKind()]}
-                              selection={
-                                selections[activeKind()]?.ranges.length
-                                  ? selections[activeKind()]
-                                  : null
-                              }
-                              composition={composition}
-                              prepare={prepareReview}
-                              validate={validateReview}
-                              annotated={(capture, data) => {
-                                if (
-                                  documentBufferFor(capture.kind) ===
-                                  capture.session
-                                ) {
-                                  if (
-                                    documentBufferFor(capture.kind)?.project
-                                      .revision === capture.revision
-                                  )
-                                    annotated(capture.kind, data);
-                                  else
-                                    void refreshAnnotations(
-                                      capture.kind,
-                                      capture.projectId,
-                                    ).catch(notice.report);
-                                }
-                              }}
-                              applied={(capture, saved) => {
-                                const current = documentBufferFor(capture.kind);
-                                if (current !== capture.session) return;
-                                current.project = saved;
-                                if (current.epoch === capture.epoch) {
-                                  current.text = saved.text;
-                                  current.epoch++;
-                                  current.editorSession++;
-                                } else current.paused = true;
-                                void refreshAnnotations(
-                                  capture.kind,
-                                  saved.projectId,
-                                ).catch(notice.report);
-                                redraw();
-                              }}
-                              locate={(comment) => {
-                                if (comment.anchor.resolvedStart !== null)
-                                  openSource(
-                                    utf16Offset(
-                                      documentBufferFor(comment.kind)?.text ??
-                                        "",
-                                      comment.anchor.resolvedStart,
-                                    ),
-                                  );
-                              }}
-                            />
-                          }
                         />
                       </section>
                     </>
@@ -1833,7 +1944,7 @@ export function MarkdownWorkspace({
                     aria-label={t.writingView}
                   >
                     <button
-                      aria-pressed={view === "manuscript"}
+                      aria-pressed={view === "manuscript" || view === "draft"}
                       onMouseDown={(event) => event.preventDefault()}
                       onClick={() => setView("manuscript")}
                     >
@@ -1846,14 +1957,6 @@ export function MarkdownWorkspace({
                     >
                       {t.writingOutline}
                     </button>
-                    {draft && (
-                      <button
-                        aria-pressed={view === "draft"}
-                        onClick={() => setView("draft")}
-                      >
-                        {t.markdownDraftPreview}
-                      </button>
-                    )}
                     {exchange && (
                       <button
                         aria-pressed={view === "exchange"}
@@ -1892,6 +1995,18 @@ export function MarkdownWorkspace({
                       )}
                     </div>
                   </div>
+                  {writingBusy && (
+                    <span role="status">{t.markdownWritingProgress}</span>
+                  )}
+                  {view === "outline" && outlineText.trim() && (
+                    <button
+                      className="primary-button"
+                      disabled={writingBusy}
+                      onClick={() => draftAction.current?.()}
+                    >
+                      {t.markdownWriteFromOutline}
+                    </button>
+                  )}
                   {(view === "outline" || view === "manuscript") && (
                     <button
                       type="button"
@@ -1905,7 +2020,21 @@ export function MarkdownWorkspace({
                       <WorkspaceIcon name="copy" />
                     </button>
                   )}
-                  <details className="document-menu" ref={documentMenu}>
+                  {(view === "outline" || view === "manuscript") && (
+                    <span className="document-lock-state" role="status">
+                      {aggregateLocks(activeKind())}
+                    </span>
+                  )}
+                  <details
+                    className="document-menu"
+                    ref={documentMenu}
+                    onToggle={(event) =>
+                      setDocumentMenuOpen(event.currentTarget.open)
+                    }
+                    onPointerEnter={documentHover.onPointerEnter}
+                    onPointerLeave={documentHover.onPointerLeave}
+                    onPointerDown={documentHover.onPointerDown}
+                  >
                     <summary
                       aria-label={t.documentMenu}
                       title={t.documentMenu}
@@ -1914,6 +2043,30 @@ export function MarkdownWorkspace({
                       <WorkspaceIcon name="menu" />
                     </summary>
                     <div className="document-menu-content">
+                      <button disabled={!activeBuffer} onClick={showComments}>
+                        {t.markdownManageComments}
+                      </button>
+                      <button
+                        disabled={!activeBuffer}
+                        onClick={() => {
+                          lockAll(activeKind(), true);
+                          if (documentMenu.current)
+                            documentMenu.current.open = false;
+                        }}
+                      >
+                        {t.markdownLockAll}
+                      </button>
+                      <button
+                        disabled={!activeBuffer}
+                        onClick={() => {
+                          lockAll(activeKind(), false);
+                          if (documentMenu.current)
+                            documentMenu.current.open = false;
+                        }}
+                      >
+                        {t.markdownUnlockAll}
+                      </button>
+
                       <button
                         disabled={!activeBuffer}
                         onClick={() => openSource()}
@@ -2051,6 +2204,15 @@ export function MarkdownWorkspace({
                   hidden={view !== "manuscript"}
                   inert={view !== "manuscript"}
                 >
+                  {current && !current.text.trim() && outlineText.trim() && (
+                    <button
+                      className="primary-button"
+                      disabled={writingBusy}
+                      onClick={() => draftAction.current?.()}
+                    >
+                      {t.markdownWriteFromOutline}
+                    </button>
+                  )}
                   {current &&
                     (projection ? (
                       <MarkdownEditor
@@ -2167,16 +2329,21 @@ export function MarkdownWorkspace({
                   >
                     <div className="dialog-heading">
                       <h2>{t.markdownDraftPreview}</h2>
-                      <button
-                        disabled={applying}
-                        onClick={() => {
-                          draftRef.current = null;
-                          setDraft(null);
-                          setView("manuscript");
-                        }}
-                      >
-                        {t.close}
-                      </button>
+                      <div className="agent-toolbar">
+                        <button
+                          disabled={applying}
+                          onClick={() => setView("manuscript")}
+                        >
+                          {t.markdownBackToManuscript}
+                        </button>
+                        <button
+                          className="primary-button"
+                          disabled={applying || draftChanged(draft)}
+                          onClick={() => void useDraft()}
+                        >
+                          {t.markdownUseDraft}
+                        </button>
+                      </div>
                     </div>
                     <p>{t.markdownDraftHelp}</p>
                     {draftChanged(draft) && (
@@ -2185,12 +2352,6 @@ export function MarkdownWorkspace({
                       </p>
                     )}
                     <MarkdownPreview text={draft.text} />
-                    <button
-                      disabled={applying || draftChanged(draft)}
-                      onClick={() => void useDraft()}
-                    >
-                      {t.markdownUseDraft}
-                    </button>
                   </section>
                 )}
               </WorkspacePane>
@@ -2198,7 +2359,79 @@ export function MarkdownWorkspace({
           </section>
         </main>
         <dialog
+          ref={commentsDialog}
+          {...commentsBackdrop}
+          className="markdown-comments-dialog"
+          aria-label={t.markdownManageComments}
+          onKeyDown={(event) => trapDialogFocus(event, event.currentTarget)}
+          onCancel={(event) => {
+            event.preventDefault();
+            closeComments();
+          }}
+        >
+          <div className="dialog-heading">
+            <h2>{t.markdownManageComments}</h2>
+            <button className="quiet-button" onClick={() => closeComments()}>
+              {t.close}
+            </button>
+          </div>
+          {current && (
+            <MarkdownReview
+              key={current.project.projectId}
+              client={platformClient}
+              t={t}
+              kind={commentsKind}
+              annotations={annotations[commentsKind]}
+              selection={
+                commentsSelection?.ranges.length ? commentsSelection : null
+              }
+              composition={composition}
+              prepare={prepareReview}
+              validate={validateReview}
+              annotated={(capture, data) => {
+                if (documentBufferFor(capture.kind) === capture.session) {
+                  if (
+                    documentBufferFor(capture.kind)?.project.revision ===
+                    capture.revision
+                  )
+                    annotated(capture.kind, data);
+                  else
+                    void refreshAnnotations(
+                      capture.kind,
+                      capture.projectId,
+                    ).catch(notice.report);
+                }
+              }}
+              applied={(capture, saved) => {
+                const current = documentBufferFor(capture.kind);
+                if (current !== capture.session) return;
+                current.project = saved;
+                if (current.epoch === capture.epoch) {
+                  current.text = saved.text;
+                  current.epoch++;
+                  current.editorSession++;
+                } else current.paused = true;
+                void refreshAnnotations(capture.kind, saved.projectId).catch(
+                  notice.report,
+                );
+                redraw();
+              }}
+              locate={(comment) => {
+                closeComments(false);
+                if (comment.anchor.resolvedStart !== null)
+                  openSource(
+                    utf16Offset(
+                      documentBufferFor(comment.kind)?.text ?? "",
+                      comment.anchor.resolvedStart,
+                    ),
+                  );
+              }}
+            />
+          )}
+        </dialog>
+        <dialog
           ref={sourceDialog}
+          {...sourceBackdrop}
           className="markdown-source-dialog"
           aria-labelledby="markdown-source-title"
           onKeyDown={(event) => trapDialogFocus(event, event.currentTarget)}
@@ -2223,6 +2456,7 @@ export function MarkdownWorkspace({
         </dialog>
         <dialog
           ref={settings}
+          {...settingsBackdrop}
           className="settings-dialog"
           aria-label={t.settings}
           onClose={() => setSettingsSection(null)}

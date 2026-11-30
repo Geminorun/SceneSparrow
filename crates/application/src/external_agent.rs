@@ -42,6 +42,42 @@ pub trait AgentDocuments: Send + Sync {
     fn recover_apply(&self, _proposal: &AgentProposal) -> Result<Option<MarkdownDocument>> {
         Ok(None)
     }
+    fn apply_scope(
+        &self,
+        proposal: &AgentProposal,
+        scope: Option<&str>,
+    ) -> Result<(MarkdownDocument, Vec<String>)> {
+        if scope.is_some() {
+            return Err("AGENT_PROPOSAL_STALE");
+        }
+        self.apply(proposal).map(|doc| {
+            (
+                doc,
+                proposal
+                    .batch
+                    .as_ref()
+                    .map(|b| b.changes.iter().map(|c| c.scope_id.clone()).collect())
+                    .unwrap_or_default(),
+            )
+        })
+    }
+    fn apply_progress(
+        &self,
+        proposal: &AgentProposal,
+    ) -> Result<Option<(MarkdownDocument, Vec<String>)>> {
+        self.recover_apply(proposal).map(|doc| {
+            doc.map(|doc| {
+                (
+                    doc,
+                    proposal
+                        .batch
+                        .as_ref()
+                        .map(|b| b.changes.iter().map(|c| c.scope_id.clone()).collect())
+                        .unwrap_or_default(),
+                )
+            })
+        })
+    }
     fn conversations(&self, _project: &str) -> Result<AgentConversationHistory> {
         Ok(AgentConversationHistory {
             current_id: None,
@@ -286,6 +322,41 @@ impl AgentSessions {
             .as_millis() as i64;
         self.documents.save_conversation(&s.snapshot())
     }
+    fn reconcile_apply(&self, turn: &mut AgentTurn) -> Result<bool> {
+        if turn.outcome.is_some() {
+            return Ok(false);
+        }
+        let Some(proposal) = &turn.proposal else {
+            return Ok(false);
+        };
+        match self.documents.apply_progress(proposal) {
+            Ok(Some((doc, ids))) => {
+                let complete = proposal
+                    .batch
+                    .as_ref()
+                    .is_none_or(|b| ids.len() == b.changes.len());
+                let result = AgentApplyResult {
+                    project_id: doc.project_id,
+                    kind: doc.kind,
+                    revision: doc.revision.ok_or("AGENT_STATE_UNAVAILABLE")?,
+                    proposal_id: proposal.id.clone(),
+                    complete: Some(complete),
+                    applied_scope_ids: Some(ids),
+                };
+                if turn.apply_result.as_ref() == Some(&result) {
+                    return Ok(false);
+                }
+                turn.apply_result = Some(result);
+                turn.apply_error = None;
+                if complete {
+                    turn.outcome = Some(AgentTurnOutcome::Applied);
+                }
+                Ok(true)
+            }
+            Err(code) => Err(code),
+            Ok(None) => Ok(false),
+        }
+    }
     fn restore(&self, project: &str, id: &str) -> Result<()> {
         self.documents.authorize(project)?;
         let mut sessions = self
@@ -297,23 +368,8 @@ impl AgentSessions {
         }
         let mut view = self.documents.load_conversation(project, id)?;
         for turn in &mut view.turns {
-            if turn.outcome.is_none()
-                && let Some(proposal) = &turn.proposal
-            {
-                match self.documents.recover_apply(proposal) {
-                    Ok(Some(doc)) => {
-                        turn.apply_result = Some(AgentApplyResult {
-                            project_id: doc.project_id,
-                            kind: doc.kind,
-                            revision: doc.revision.ok_or("AGENT_STATE_UNAVAILABLE")?,
-                            proposal_id: proposal.id.clone(),
-                        });
-                        turn.apply_error = None;
-                        turn.outcome = Some(AgentTurnOutcome::Applied);
-                    }
-                    Err(code) => turn.apply_error = Some(code.into()),
-                    Ok(None) => {}
-                }
+            if let Err(code) = self.reconcile_apply(turn) {
+                turn.apply_error = Some(code.into());
             }
         }
         if sessions.len() >= MAX_SESSIONS {
@@ -341,36 +397,32 @@ impl AgentSessions {
                 }
                 let request = AgentSendTurn {
                     capture_request: None,
+                    engine_id: view.engine_id.clone(),
+                    model_id: view.model_id.clone(),
                     request_id: view.request_id.clone(),
                     instruction: view.instruction.clone(),
                     attachment: view.attachment.clone(),
                 };
-                let apply = view.apply_result.clone().map(Ok).or_else(|| {
-                    if view.proposal.as_ref().is_some_and(|p| p.batch.is_some())
-                        && matches!(
-                            view.apply_error.as_deref(),
-                            Some(
-                                "MARKDOWN_STORAGE_UNAVAILABLE" | "MARKDOWN_ANNOTATIONS_UNAVAILABLE"
-                            )
-                        )
-                    {
-                        return None;
-                    }
-                    view.apply_error.as_deref().map(|code| {
-                        Err(match code {
-                            "MARKDOWN_CONFLICT" => "MARKDOWN_CONFLICT",
-                            "MARKDOWN_LOCKED" => "MARKDOWN_LOCKED",
-                            "MARKDOWN_LOCK_CONFLICT" => "MARKDOWN_LOCK_CONFLICT",
-                            "MARKDOWN_STORAGE_UNAVAILABLE" => "MARKDOWN_STORAGE_UNAVAILABLE",
-                            "AGENT_SELECTION_INVALID" => "AGENT_SELECTION_INVALID",
-                            "AGENT_OUTPUT_INVALID" => "AGENT_OUTPUT_INVALID",
-                            "AGENT_STATE_UNAVAILABLE" => "AGENT_STATE_UNAVAILABLE",
-                            "MARKDOWN_PROJECT_INVALID" => "MARKDOWN_PROJECT_INVALID",
-                            "MARKDOWN_TEXT_INVALID" => "MARKDOWN_TEXT_INVALID",
-                            _ => "AGENT_PROPOSAL_STALE",
+                let apply = if view.proposal.as_ref().is_some_and(|p| p.batch.is_some()) {
+                    None
+                } else {
+                    view.apply_result.clone().map(Ok).or_else(|| {
+                        view.apply_error.as_deref().map(|code| {
+                            Err(match code {
+                                "MARKDOWN_CONFLICT" => "MARKDOWN_CONFLICT",
+                                "MARKDOWN_LOCKED" => "MARKDOWN_LOCKED",
+                                "MARKDOWN_LOCK_CONFLICT" => "MARKDOWN_LOCK_CONFLICT",
+                                "MARKDOWN_STORAGE_UNAVAILABLE" => "MARKDOWN_STORAGE_UNAVAILABLE",
+                                "AGENT_SELECTION_INVALID" => "AGENT_SELECTION_INVALID",
+                                "AGENT_OUTPUT_INVALID" => "AGENT_OUTPUT_INVALID",
+                                "AGENT_STATE_UNAVAILABLE" => "AGENT_STATE_UNAVAILABLE",
+                                "MARKDOWN_PROJECT_INVALID" => "MARKDOWN_PROJECT_INVALID",
+                                "MARKDOWN_TEXT_INVALID" => "MARKDOWN_TEXT_INVALID",
+                                _ => "AGENT_PROPOSAL_STALE",
+                            })
                         })
                     })
-                });
+                };
                 let events = vec![AgentEvent::Final {
                     sequence: 1,
                     project_id: project.into(),
@@ -454,20 +506,8 @@ impl AgentSessions {
                     .iter_mut()
                     .find(|t| t.view.id == action.value)
                     .ok_or("AGENT_TURN_NOT_FOUND")?;
-                if t.view.outcome.is_none()
-                    && let Some(proposal) = &t.view.proposal
-                    && let Some(doc) = self.documents.recover_apply(proposal)?
-                {
-                    let result = AgentApplyResult {
-                        project_id: doc.project_id,
-                        kind: doc.kind,
-                        revision: doc.revision.ok_or("AGENT_STATE_UNAVAILABLE")?,
-                        proposal_id: proposal.id.clone(),
-                    };
-                    t.view.apply_result = Some(result.clone());
-                    t.view.outcome = Some(AgentTurnOutcome::Applied);
-                    t.view.apply_error = None;
-                    t.apply = Some(Ok(result));
+                self.reconcile_apply(&mut t.view)?;
+                if t.view.outcome == Some(AgentTurnOutcome::Applied) {
                     self.persist(s)?;
                     return Err("AGENT_PROPOSAL_STALE");
                 }
@@ -625,6 +665,25 @@ impl AgentSessions {
             .lock()
             .map_err(|_| "AGENT_STATE_UNAVAILABLE")?;
         let s = session(&mut sessions, project, id)?;
+        let mut recovered = false;
+        for t in &mut s.turns {
+            match self.reconcile_apply(&mut t.view) {
+                Ok(true) => {
+                    recovered = true;
+                    if t.view.outcome == Some(AgentTurnOutcome::Applied) {
+                        t.apply = t.view.apply_result.clone().map(Ok);
+                    }
+                }
+                Err(code) => {
+                    recovered |= t.view.apply_error.as_deref() != Some(code);
+                    t.view.apply_error = Some(code.into());
+                }
+                Ok(false) => {}
+            }
+        }
+        if recovered {
+            self.persist(s)?;
+        }
         if s.turns
             .iter()
             .any(|t| t.view.error_code.as_deref() == Some("AGENT_TIMEOUT"))
@@ -645,12 +704,20 @@ impl AgentSessions {
             .iter()
             .find(|t| t.id == turn)
             .ok_or("AGENT_TURN_NOT_FOUND")?;
+        let engine_id = saved.engine_id.as_deref().unwrap_or(&view.engine_id);
+        let model_id = saved.model_id.as_deref().unwrap_or(&view.model_id);
+        let request = self
+            .documents
+            .load_request(project, id, turn)?
+            .filter(|payload| payload.engine_id == engine_id && payload.model_id == model_id);
         Ok(AgentRequestDetails {
             project_id: project.into(),
             session_id: id.into(),
             turn_id: turn.into(),
             status: saved.status.clone(),
-            request: self.documents.load_request(project, id, turn)?,
+            engine_id: Some(engine_id.into()),
+            model_id: Some(model_id.into()),
+            request,
         })
     }
     pub fn start(
@@ -673,6 +740,11 @@ impl AgentSessions {
             // Capture preferences never change a paid request's identity, including after restart.
             return if t.request.instruction == request.instruction
                 && t.request.attachment == request.attachment
+                && request.engine_id.is_some() == request.model_id.is_some()
+                && t.view.engine_id.as_deref().unwrap_or(&s.view.engine_id)
+                    == request.engine_id.as_deref().unwrap_or(&s.view.engine_id)
+                && t.view.model_id.as_deref().unwrap_or(&s.view.model_id)
+                    == request.model_id.as_deref().unwrap_or(&s.view.model_id)
             {
                 Ok((t.view.clone(), None))
             } else {
@@ -728,11 +800,25 @@ impl AgentSessions {
         if retained + bytes > MAX_SESSION_BYTES {
             return Err("AGENT_SESSION_LIMIT");
         }
-        self.adapter.check(&s.view.engine_id, &s.view.model_id)?;
+        let (engine_id, model_id) = match (&request.engine_id, &request.model_id) {
+            (Some(engine), Some(model))
+                if identifier(engine)
+                    && valid_text(model, 128)
+                    && !model.trim().is_empty()
+                    && !model.chars().any(char::is_control) =>
+            {
+                (engine.clone(), model.clone())
+            }
+            (None, None) => (s.view.engine_id.clone(), s.view.model_id.clone()),
+            _ => return Err("AGENT_REQUEST_INVALID"),
+        };
+        self.adapter.check(&engine_id, &model_id)?;
         if s.view.title.is_empty() {
             s.view.title = request.instruction.trim().chars().take(60).collect();
         }
         let view = AgentTurn {
+            engine_id: Some(engine_id.clone()),
+            model_id: Some(model_id.clone()),
             id: Uuid::new_v4().to_string(),
             request_id: request.request_id.clone(),
             context: captured.context,
@@ -797,8 +883,8 @@ impl AgentSessions {
                         .map(|(_, h)| h)
                         .collect()
                 },
-                engine_id: s.view.engine_id.clone(),
-                model_id: s.view.model_id.clone(),
+                engine_id,
+                model_id,
                 session_id: id.into(),
                 turn_id: view.id.clone(),
                 instruction: request.instruction.clone(),
@@ -916,8 +1002,8 @@ impl AgentSessions {
         if let AgentDelta::Request(payload) = &delta {
             // Optional diagnostics must never affect an already written provider request.
             if t.request.capture_request == Some(true)
-                && payload.engine_id == s.view.engine_id
-                && payload.model_id == s.view.model_id
+                && payload.engine_id == t.view.engine_id.as_deref().unwrap_or(&s.view.engine_id)
+                && payload.model_id == t.view.model_id.as_deref().unwrap_or(&s.view.model_id)
                 && matches!(payload.engine_id.as_str(), "codex" | "deepseek")
                 && valid_text(&payload.text, 512 * 1024)
                 && valid_text(&payload.instructions, 16 * 1024)
@@ -1115,6 +1201,9 @@ impl AgentSessions {
             .filter(|s| s.view.project_id == project)
             .ok_or("AGENT_SESSION_NOT_FOUND")?;
         for t in &mut s.turns {
+            if let Err(code) = self.reconcile_apply(&mut t.view) {
+                t.view.apply_error = Some(code.into());
+            }
             settle(t, &s.view, AgentTurnStatus::Cancelled, None, String::new());
         }
         if !s.closed {
@@ -1157,6 +1246,16 @@ impl AgentSessions {
         turn: &str,
         proposal: &str,
     ) -> Result<AgentApplyResult> {
+        self.apply_scope(project, id, turn, proposal, None)
+    }
+    pub fn apply_scope(
+        &self,
+        project: &str,
+        id: &str,
+        turn: &str,
+        proposal: &str,
+        scope: Option<&str>,
+    ) -> Result<AgentApplyResult> {
         self.restore(project, id)?;
         let mut sessions = self
             .sessions
@@ -1191,25 +1290,27 @@ impl AgentSessions {
         if t.view.outcome == Some(AgentTurnOutcome::Discarded) {
             return Err("AGENT_PROPOSAL_STALE");
         }
-        if let Some(result) = &t.apply {
+        if (p.batch.is_none() || t.view.outcome == Some(AgentTurnOutcome::Applied))
+            && let Some(result) = &t.apply
+        {
             return result.clone();
         }
-        let result = self.documents.apply(p).and_then(|doc| {
+        let result = self.documents.apply_scope(p, scope).and_then(|(doc, ids)| {
             Ok(AgentApplyResult {
                 project_id: doc.project_id,
                 kind: doc.kind,
                 revision: doc.revision.ok_or("AGENT_STATE_UNAVAILABLE")?,
                 proposal_id: p.id.clone(),
+                complete: Some(
+                    p.batch
+                        .as_ref()
+                        .is_none_or(|b| ids.len() == b.changes.len()),
+                ),
+                applied_scope_ids: Some(ids),
             })
         });
-        // A repeated Apply returns the original outcome, including conflicts; retry needs a new turn.
-        t.apply = if p.batch.is_some()
-            && result.as_ref().err().is_some_and(|e| {
-                matches!(
-                    *e,
-                    "MARKDOWN_STORAGE_UNAVAILABLE" | "MARKDOWN_ANNOTATIONS_UNAVAILABLE"
-                )
-            }) {
+        // Batch retries consult their durable receipt; one rejected scope cannot fence independent scopes.
+        t.apply = if p.batch.is_some() {
             None
         } else {
             Some(result.clone())
@@ -1218,7 +1319,10 @@ impl AgentSessions {
             Ok(value) => {
                 t.view.apply_error = None;
                 t.view.apply_result = Some(value.clone());
-                t.view.outcome = Some(AgentTurnOutcome::Applied);
+                if value.complete != Some(false) {
+                    t.view.outcome = Some(AgentTurnOutcome::Applied);
+                    t.apply = Some(Ok(value.clone()));
+                }
             }
             Err(code) => t.view.apply_error = Some((*code).into()),
         }
@@ -1302,6 +1406,8 @@ mod tests {
     }
     fn request() -> AgentSendTurn {
         AgentSendTurn {
+            engine_id: None,
+            model_id: None,
             capture_request: None,
             request_id: "turn".into(),
             instruction: "Question".into(),
@@ -1506,6 +1612,63 @@ mod tests {
                     .is_some()
             );
         }
+    }
+    #[test]
+    fn wwp_ac02_turn_models_preserve_context_and_deduplicate_before_dispatch() {
+        let sessions = AgentSessions::new(Arc::new(Documents), Arc::new(Adapter::default()));
+        let owner = create(&sessions, 0);
+        let legacy = request();
+        let (first, _) = sessions
+            .start("project", &owner.id, legacy.clone())
+            .unwrap();
+        sessions
+            .release_dispatch("project", &owner.id, &first.id)
+            .unwrap();
+        sessions
+            .finish(
+                "project",
+                &owner.id,
+                &first.id,
+                Ok(AgentOutput {
+                    reply: "Earlier context".into(),
+                    replacement: None,
+                    changes: None,
+                }),
+            )
+            .unwrap();
+        let mut next = request();
+        next.request_id = "pro-turn".into();
+        next.engine_id = Some("deepseek".into());
+        next.model_id = Some("deepseek-v4-pro".into());
+        let (turn, dispatch) = sessions.start("project", &owner.id, next.clone()).unwrap();
+        let input = dispatch.unwrap().input;
+        assert_eq!(input.engine_id, "deepseek");
+        assert_eq!(input.model_id, "deepseek-v4-pro");
+        assert_eq!(input.history[0].reply, "Earlier context");
+        assert_eq!(turn.model_id.as_deref(), Some("deepseek-v4-pro"));
+        assert!(
+            sessions
+                .start("project", &owner.id, next.clone())
+                .unwrap()
+                .1
+                .is_none()
+        );
+        next.model_id = Some("deepseek-flash".into());
+        assert_eq!(
+            sessions.start("project", &owner.id, next).err(),
+            Some("AGENT_REQUEST_CONFLICT")
+        );
+        let view = sessions.read("project", &owner.id).unwrap();
+        assert_eq!(view.engine_id, owner.engine_id);
+        assert_eq!(view.model_id, owner.model_id);
+        assert_eq!(view.turns.len(), 2);
+        assert!(
+            sessions
+                .start("project", &owner.id, legacy)
+                .unwrap()
+                .1
+                .is_none()
+        );
     }
     #[test]
     fn ewa_followup_uses_only_completed_history_from_its_own_session() {

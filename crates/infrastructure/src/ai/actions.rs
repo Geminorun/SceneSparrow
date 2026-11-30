@@ -6,7 +6,13 @@ use std::{
 };
 use worker::{WorkerOperation, run_worker};
 
-type TextReceipt = (String, Option<Result<String>>);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextOutput {
+    pub text: String,
+    pub engine_id: String,
+    pub model_id: String,
+}
+type TextReceipt = (String, Option<Result<TextOutput>>);
 pub struct TextAction<'a> {
     pub action_id: &'a str,
     pub session_id: &'a str,
@@ -73,7 +79,7 @@ impl SettingsActions {
         &self,
         settings: &settings::SettingsStore,
         action: TextAction<'_>,
-    ) -> Result<String> {
+    ) -> Result<TextOutput> {
         use scenesparrow_application::ai::AiSettingsPort;
         let TextAction {
             action_id,
@@ -149,8 +155,14 @@ impl SettingsActions {
                     &prompt,
                     input.output_spec.max_bytes as usize,
                 )
+                .map(|text| TextOutput {
+                    text,
+                    engine_id: "deepseek".into(),
+                    model_id: config.model.id.clone(),
+                })
                 .map_err(AiError);
             }
+            let model_id = config.model.id.clone();
             let (run, bytes, fence) = action_run(config, action_id, input)?;
             let (_, output) = run_worker(
                 &run,
@@ -166,7 +178,13 @@ impl SettingsActions {
                 output.len() <= input.output_spec.max_bytes as usize,
                 "OUTPUT_TOO_LARGE",
             )?;
-            String::from_utf8(output).map_err(|_| AiError("OUTPUT_INVALID"))
+            String::from_utf8(output)
+                .map(|text| TextOutput {
+                    text,
+                    engine_id: "direct-api".into(),
+                    model_id,
+                })
+                .map_err(|_| AiError("OUTPUT_INVALID"))
         })();
         if let Some((_, result)) = safe(self.texts.lock())?.get_mut(action_id) {
             *result = Some(outcome.clone());
@@ -318,16 +336,21 @@ mod text_tests {
         let input = input();
         let digest = hash(&serde_json::to_vec(&("fingerprint", "project", &input)).unwrap());
         let first = uuid::Uuid::new_v4().to_string();
+        let output = |text: &str| TextOutput {
+            text: text.into(),
+            engine_id: "direct-api".into(),
+            model_id: "actual-model".into(),
+        };
         {
             let mut texts = actions.texts.lock().unwrap();
             texts.insert(
                 first.clone(),
-                (digest.clone(), Some(Ok("Retained result".into()))),
+                (digest.clone(), Some(Ok(output("Retained result")))),
             );
             for _ in 1..32 {
                 texts.insert(
                     uuid::Uuid::new_v4().to_string(),
-                    (digest.clone(), Some(Ok("Other result".into()))),
+                    (digest.clone(), Some(Ok(output("Other result")))),
                 );
             }
         }
@@ -340,7 +363,7 @@ mod text_tests {
         };
         assert_eq!(
             actions.text(&settings, action(&first, "project")).unwrap(),
-            "Retained result"
+            output("Retained result")
         );
         assert_eq!(
             actions.text(&settings, action(&first, "another project")),
