@@ -494,7 +494,7 @@ test("AWR-AC04/12 unified generation, chronological results, compact history and
   await page.screenshot({ path: ".artifacts/awr-agent-history-960.png" });
 });
 
-test("AWR-AC06/12 ordinary send captures the document notes and keeps one compact batch preview", async ({
+test("MAI-AC05–06 / AWR-AC06/12 ordinary send captures the document notes and keeps one compact batch preview", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 1280, height: 720 });
@@ -556,42 +556,93 @@ test("AWR-AC06/12 ordinary send captures the document notes and keeps one compac
     "Outline · 3 open comments",
   );
   await expect(
-    page.getByRole("button", { name: "Apply", exact: true }),
-  ).toHaveClass("primary-button");
-  await page.screenshot({ path: ".artifacts/awr-batch-summary-1280.png" });
-  await page.locator(".agent-batch-change summary").first().click();
-  await expect(page.locator(".agent-batch-change").first()).toContainText(
-    "让开场更有画面感",
+    page.getByRole("button", { name: "Apply all", exact: true }),
+  ).toHaveCount(0);
+  const review = page.getByRole("dialog", {
+    name: "Review changes",
+    exact: true,
+  });
+  for (const width of [1280, 960]) {
+    await page.setViewportSize({ width, height: 720 });
+    if (width === 960)
+      await page
+        .getByRole("button", { name: "Open assistant", exact: true })
+        .click();
+    await expect(composer(page)).toBeInViewport();
+    await page
+      .getByRole("button", { name: "Review changes", exact: true })
+      .click();
+    await expect(review).toBeVisible();
+    await expect(
+      review.getByText("Change 1 of 2", { exact: true }),
+    ).toBeVisible();
+    await expect(review).toContainText("让开场更有画面感");
+    await expect(
+      review.getByRole("button", { name: "Previous", exact: true }),
+    ).toBeDisabled();
+    await expect(
+      review.getByRole("button", { name: "Apply all", exact: true }),
+    ).toHaveClass("primary-button");
+    const bounds = await review.boundingBox();
+    expect(bounds!.width).toBeGreaterThan(800);
+    expect(bounds!.x).toBeGreaterThanOrEqual(0);
+    expect(bounds!.y + bounds!.height).toBeLessThanOrEqual(720);
+    await page.screenshot({ path: `/tmp/mai-review-${width}.png` });
+    await review.getByRole("button", { name: "Next", exact: true }).click();
+    await expect(
+      review.getByText("Change 2 of 2", { exact: true }),
+    ).toBeVisible();
+    await expect(
+      review.getByRole("button", { name: "Next", exact: true }),
+    ).toBeDisabled();
+    await review.getByRole("button", { name: "Previous", exact: true }).click();
+    await review.getByRole("button", { name: "Close", exact: true }).click();
+    await expect(review).toHaveCount(0);
+    await expect(
+      page.getByRole("button", { name: "Review changes", exact: true }),
+    ).toBeFocused();
+  }
+  expect((await (await page.request.get(docPath)).json()).text).toBe(text);
+  await expect(page.locator(".agent-pending-comments")).toHaveText(
+    "Open comments: 3",
   );
-  await expect(
-    page.getByRole("button", { name: "Apply", exact: true }),
-  ).toHaveCount(1);
-  await expect(composer(page)).toBeInViewport();
-  await page.screenshot({ path: ".artifacts/awr-batch-preview-1280.png" });
-  await page.setViewportSize({ width: 960, height: 720 });
   await page
-    .getByRole("button", { name: "Open assistant", exact: true })
+    .getByRole("button", { name: "Review changes", exact: true })
     .click();
-  await expect(composer(page)).toBeInViewport();
-  await page.screenshot({ path: ".artifacts/awr-batch-preview-960.png" });
-  await page.locator(".agent-batch-change summary").first().click();
-  await page.screenshot({ path: ".artifacts/awr-batch-summary-960.png" });
-  await page.locator(".agent-batch-change summary").first().click();
-  await page.setViewportSize({ width: 1280, height: 720 });
-  await page
-    .getByRole("button", { name: "Go to passage", exact: true })
+  await review
+    .getByRole("button", { name: "Jump to original", exact: true })
     .click();
   await expect(page.locator("#markdown-outline-editor")).toBeFocused();
   await expect(page.locator(".agent-context-chip")).toContainText(
     "Displayed document",
   );
-  await page.getByRole("button", { name: "Apply", exact: true }).click();
+  await page
+    .getByRole("button", { name: "Open assistant", exact: true })
+    .click();
+  await page
+    .getByRole("button", { name: "Review changes", exact: true })
+    .click();
+  await review.getByRole("button", { name: "Apply all", exact: true }).click();
   await expect(page.getByText("Applied", { exact: true })).toBeVisible();
+  await expect(page.locator(".agent-pending-comments")).toHaveText(
+    "Open comments: 1",
+  );
   const live = await (await page.request.get(docPath)).json();
   expect(live.text).toContain("The city wakes at dawn");
   expect(live.text).toContain("Locked ending");
   await page.reload();
+  await page
+    .getByRole("button", { name: "Open assistant", exact: true })
+    .click();
   await expect(page.getByText("Applied", { exact: true })).toBeVisible();
+  const remaining = await (
+    await page.request.get(`${docPath}/annotations`)
+  ).json();
+  expect(
+    remaining.comments
+      .filter((comment: any) => comment.status === "open")
+      .map((comment: any) => comment.text),
+  ).toEqual(["Keep the quiet ending"]);
 });
 
 test("AWR-AC08 Ask waits for a question, keeps research read-only, and restores project/public citations in history", async ({
@@ -641,7 +692,7 @@ test("AWR-AC08 Ask waits for a question, keeps research read-only, and restores 
     "Manuscript · Read-only research",
   );
   await expect(
-    page.getByRole("button", { name: "Apply", exact: true }),
+    page.getByRole("button", { name: "Apply all", exact: true }),
   ).toHaveCount(0);
   await send(page, "请用公开资料查证这句话的出处。");
   const citation = page.getByRole("link", {

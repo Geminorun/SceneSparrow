@@ -841,5 +841,16 @@
   "VIDEO_EXPORT_FAILED": "The video export could not be prepared. Reopen the project and try again.",
   "VIDEO_BUSY": "A video operation is running. Wait for it to finish, then reopen the project.",
   "VIDEO_INTERRUPTED": "The video request was interrupted. Its input is retained; send a new request to retry.",
-  "VIDEO_RENDER_UNAVAILABLE": "The rendering browser is unavailable. Ask the operator to configure the video renderer."
+  "VIDEO_RENDER_UNAVAILABLE": "The rendering browser is unavailable. Ask the operator to configure the video renderer.",
+  "agentProviderModel": "Provider and model",
+  "agentUnavailableChoice": "Unavailable",
+  "agentPendingComments": "Open comments: {count}",
+  "agentReviewChanges": "Review changes",
+  "agentApplyAll": "Apply all",
+  "agentPreviousChange": "Previous",
+  "agentNextChange": "Next",
+  "agentChangeNavigation": "Change navigation",
+  "agentChangePosition": "Change {current} of {total}",
+  "agentJumpOriginal": "Jump to original",
+  "agentWholeProposal": "Apply all changes together."
 }

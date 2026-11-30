@@ -2839,33 +2839,16 @@ body > .notifications {
   border-inline-start: 2px solid var(--accent);
   padding-inline-start: 8px;
 }
-.agent-proposal pre {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-.agent-proposal h3 {
-  font-size: 12px;
-}
 .agent-composer {
   flex-shrink: 0;
   border-top: 1px solid var(--border);
   padding: 8px;
 }
-.agent-context-chip {
-  font-size: 12px;
-  border-radius: 12px;
-  border: 1px solid var(--border);
-  padding: 3px 8px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  margin-bottom: 8px;
-}
 .agent-composer textarea {
   width: 100%;
   resize: vertical;
-  min-height: 76px;
-  max-height: 180px;
+  min-height: 64px;
+  max-height: 120px;
 }
 .agent-toolbar {
   padding: 6px 0 0;
@@ -2960,10 +2943,6 @@ body > .notifications {
   overflow-wrap: anywhere;
   font-family: inherit;
 }
-.agent-composer textarea {
-  min-height: 64px;
-  max-height: 120px;
-}
 .agent-review-tools {
   border-top: 1px solid var(--border);
   padding-top: 8px;
@@ -3002,13 +2981,6 @@ body > .notifications {
 }
 .agent-batch-summary {
   font-weight: 600;
-}
-.agent-batch-change {
-  border-top: 1px solid var(--border);
-  padding-block: 0.55rem;
-}
-.agent-batch-change > summary {
-  cursor: pointer;
 }
 .agent-batch-comments,
 .agent-batch-unresolved {
@@ -3127,4 +3099,162 @@ body > .notifications {
 }
 .markdown-block-menu button {
   text-align: start;
+}
+
+/* Keep the writing timeline above a stable, compact composer. */
+.agent-heading,
+.agent-composer {
+  background: var(--paper);
+}
+.agent-heading {
+  flex-shrink: 0;
+}
+.agent-context-chip {
+  font-size: 12px;
+  margin-bottom: 8px;
+  display: grid;
+  gap: 5px;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+  white-space: normal;
+  overflow: visible;
+}
+.agent-document-context,
+.agent-pending-comments {
+  color: var(--muted);
+  font-size: 11px;
+}
+.agent-quote-context {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-inline-start: 2px solid var(--accent);
+  padding-inline-start: 7px;
+  min-width: 0;
+}
+.agent-quote-context > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.agent-quote-context button {
+  flex-shrink: 0;
+  min-width: 26px;
+  min-height: 26px;
+}
+.agent-composer-toolbar {
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) auto;
+  gap: 6px;
+}
+.agent-composer-toolbar select {
+  width: 100%;
+  max-width: none;
+  text-overflow: ellipsis;
+}
+.agent-composer-toolbar > button {
+  min-width: 54px;
+  margin: 0;
+  white-space: nowrap;
+  color: var(--paper);
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.agent-review-link {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.agent-review-dialog {
+  width: min(900px, calc(100vw - 64px));
+  max-width: none;
+  max-height: calc(100dvh - 64px);
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--paper);
+  color: var(--ink);
+  box-shadow: 0 18px 64px #0003;
+}
+.agent-review-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+.agent-review-dialog::backdrop {
+  background: #17232470;
+}
+.agent-review-heading,
+.agent-review-navigation,
+.agent-review-footer {
+  padding: 16px 24px;
+  flex-shrink: 0;
+}
+.agent-review-heading,
+.agent-review-navigation {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.agent-review-heading {
+  border-bottom: 1px solid var(--border);
+}
+.agent-review-heading h2 {
+  margin: 0;
+  font-size: 18px;
+}
+.agent-review-heading p {
+  margin: 4px 0 0;
+  font-size: 12px;
+}
+.agent-review-body {
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 0 24px 20px;
+  overflow-wrap: anywhere;
+}
+.agent-review-navigation {
+  padding-inline: 0;
+  font-size: 12px;
+}
+.agent-review-body .markdown-exchange-diff pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: inherit;
+  font-size: 15px;
+  line-height: 1.65;
+  padding: 12px 16px;
+}
+.agent-review-body .markdown-exchange-diff h3 {
+  font-size: 12px;
+}
+.agent-review-footer {
+  border-top: 1px solid var(--border);
+}
+.agent-review-footer p {
+  margin: 0 0 8px;
+  font-size: 12px;
+}
+.agent-review-footer .agent-toolbar {
+  justify-content: flex-end;
+}
+.agent-review-footer .agent-toolbar > button {
+  margin: 0;
+}
+@media (max-width: 600px) {
+  .agent-review-dialog {
+    width: calc(100vw - 24px);
+    max-height: calc(100dvh - 24px);
+  }
+  .agent-review-heading,
+  .agent-review-footer {
+    padding: 12px 16px;
+  }
+  .agent-review-body {
+    padding-inline: 16px;
+  }
 }

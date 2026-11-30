@@ -841,5 +841,16 @@
   "VIDEO_EXPORT_FAILED": "无法准备视频导出。请重新打开项目后重试。",
   "VIDEO_BUSY": "视频操作正在进行。请等待完成后重新打开项目。",
   "VIDEO_INTERRUPTED": "视频请求已中断。已保留输入；请发送新请求以重试。",
-  "VIDEO_RENDER_UNAVAILABLE": "渲染浏览器不可用。请联系管理员配置视频渲染器。"
+  "VIDEO_RENDER_UNAVAILABLE": "渲染浏览器不可用。请联系管理员配置视频渲染器。",
+  "agentProviderModel": "服务与模型",
+  "agentUnavailableChoice": "暂不可用",
+  "agentPendingComments": "待处理批注：{count}",
+  "agentReviewChanges": "审阅修改",
+  "agentApplyAll": "应用全部",
+  "agentPreviousChange": "上一处",
+  "agentNextChange": "下一处",
+  "agentChangeNavigation": "切换修改",
+  "agentChangePosition": "第 {current} 处，共 {total} 处",
+  "agentJumpOriginal": "定位原文",
+  "agentWholeProposal": "全部修改将一起应用。"
 }

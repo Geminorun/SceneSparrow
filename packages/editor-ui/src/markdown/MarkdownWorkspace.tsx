@@ -1650,7 +1650,20 @@ export function MarkdownWorkspace({
                             pane.right.tab === "agent" && pane.visible("right")
                           }
                           composition={composition}
-                          contextLabel={`${(agentAttachment?.kind ?? activeKind()) === "outline" ? t.writingOutline : t.manuscript} · ${agentExcerpt !== null ? `${t.agentSelectionContext}: ${agentExcerpt}` : t.agentDocumentContext}`}
+                          documentLabel={
+                            (agentAttachment?.kind ?? activeKind()) ===
+                            "outline"
+                              ? t.writingOutline
+                              : t.manuscript
+                          }
+                          quote={agentExcerpt}
+                          pendingComments={
+                            annotations[
+                              agentAttachment?.kind ?? activeKind()
+                            ].comments.filter(
+                              (comment) => comment.status === "open",
+                            ).length
+                          }
                           clearSelection={
                             agentAttachment
                               ? () => setAgentAttachment(null)
@@ -1695,13 +1708,14 @@ export function MarkdownWorkspace({
                               owner.text !== owner.project.text
                             )
                               throw new ApiError("MARKDOWN_CONFLICT");
-                            flushSync(() =>
+                            flushSync(() => {
+                              if (pane.narrow) pane.collapse("right");
                               setView(
                                 context.kind === "outline"
                                   ? "outline"
                                   : "manuscript",
-                              ),
-                            );
+                              );
+                            });
                             const target =
                               context.kind === "outline"
                                 ? outlineEditor.current

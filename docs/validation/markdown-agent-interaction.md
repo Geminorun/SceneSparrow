@@ -22,3 +22,22 @@ Ponytail Review traced the shared editor and atomic lock guard. The root replaye
 eight relevant Chromium cases, eight projection unit cases, and six Rust
 annotation cases. The implementation pass also ran the 315 JS unit tests and
 workspace typecheck.
+
+## MAI-T02 — Agent composer and document-width review
+
+- The composer keeps one grouped provider/model chooser, separate quote and
+  document context, and a pending-comment count. Changing the provider preserved
+  typed text and left old conversations available. The AI writing path, history,
+  and stream-follow behavior exercised their normal entry points.
+- Chromium inspected the review surface at 1280×720 and 960×720 with bilingual
+  content. It exercised both changes, Close focus restoration, and Jump to
+  original. Narrow Jump closes the assistant drawer before focusing the text.
+- The result card and review dialog share the existing proposal identity.
+  Applying remains guarded against newer input and live locks and only settles
+  the comments covered by successful application. Closing preserves the proposal.
+
+Ponytail Review checked the conversation switch, applied-result ownership, and
+the real narrow-pane focus transition. The root replayed all 28 conversation and
+external Agent browser cases after checking the unavailable-model fallback.
+Workspace typecheck and the Web production build passed. Native platforms and
+hosted providers remain unverified.

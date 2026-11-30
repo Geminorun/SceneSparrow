@@ -5,6 +5,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import type {
   AgentContext,
   AgentConversationSummary,
@@ -49,7 +50,9 @@ export function AgentConversation({
   projectId,
   t,
   active,
-  contextLabel,
+  documentLabel,
+  quote,
+  pendingComments,
   clearSelection,
   composition,
   prepareIntent,
@@ -66,7 +69,9 @@ export function AgentConversation({
   projectId: string;
   t: typeof en;
   active: boolean;
-  contextLabel: string;
+  documentLabel: string;
+  quote: string | null;
+  pendingComments: number;
   clearSelection?: (() => void) | undefined;
   composition: CompositionActions;
   prepareIntent: () => () => Promise<AgentCapture>;
@@ -117,6 +122,23 @@ export function AgentConversation({
   const [title, setTitle] = useState(""),
     [more, setMore] = useState(false),
     [following, setFollowing] = useState(true);
+  const [reviewTurn, setReviewTurn] = useState<Turn | null>(null);
+  const [changeIndex, setChangeIndex] = useState(0);
+  const reviewDialog = useRef<HTMLDialogElement>(null);
+  const reviewTrigger = useRef<HTMLButtonElement | null>(null);
+  function dismissReview() {
+    reviewDialog.current?.close();
+    setReviewTurn(null);
+    if (reviewTrigger.current?.isConnected) reviewTrigger.current.focus();
+  }
+  useEffect(() => {
+    const dialog = reviewDialog.current;
+    if (reviewTurn && active) dialog?.showModal();
+    else if (dialog?.open) dialog.close();
+    return () => {
+      if (dialog?.open) dialog.close();
+    };
+  }, [reviewTurn, active]);
   const textRef = useRef(text);
   textRef.current = text;
   const draftEpoch = useRef(0),
@@ -142,6 +164,7 @@ export function AgentConversation({
     return data;
   };
   function detach() {
+    setReviewTurn(null);
     generation.current++;
     if (sendIntent.current) composition.cancel(sendIntent.current.key);
     sendIntent.current = null;
@@ -586,6 +609,7 @@ export function AgentConversation({
               .then(() => {
                 turn.outcome = "applied";
                 delete turn.error;
+                setReviewTurn((current) => (current === turn ? null : current));
               })
               .catch((failure) => {
                 turn.error = failure;
@@ -597,7 +621,7 @@ export function AgentConversation({
               });
           }}
         >
-          {t.agentApply}
+          {t.agentApplyAll}
         </button>
         <button
           disabled={turn.applying}
@@ -609,6 +633,7 @@ export function AgentConversation({
               })
               .then(() => {
                 turn.outcome = "discarded";
+                setReviewTurn((current) => (current === turn ? null : current));
                 redraw();
               })
               .catch(notice.report)
@@ -857,10 +882,9 @@ export function AgentConversation({
                   className="agent-proposal"
                   aria-label={t.agentProposal}
                 >
-                  {turn.proposal.batch ? (
-                    <>
-                      <p className="agent-batch-summary">
-                        {t.agentBatchSummary
+                  <p className="agent-batch-summary">
+                    {turn.proposal.batch
+                      ? t.agentBatchSummary
                           .replace(
                             "{changes}",
                             String(turn.proposal.batch.changes.length),
@@ -873,89 +897,23 @@ export function AgentConversation({
                                 0,
                               ),
                             ),
-                          )}
-                      </p>
-                      {proposalControls(turn)}
-                      {turn.proposal.batch.changes.map((change, index) => {
-                        const scope = turn.proposal!.context.batch!.scopes.find(
-                          (scope) => scope.id === change.scopeId,
-                        )!;
-                        return (
-                          <details
-                            className="agent-batch-change"
-                            key={change.scopeId}
-                          >
-                            <summary>
-                              {t.agentBatchChange.replace(
-                                "{number}",
-                                String(index + 1),
-                              )}
-                            </summary>
-                            <ul className="agent-batch-comments">
-                              {scope.commentIds.map((id) => (
-                                <li key={id}>
-                                  {
-                                    turn.proposal!.context.batch!.comments.find(
-                                      (c) => c.id === id,
-                                    )?.text
-                                  }
-                                </li>
-                              ))}
-                            </ul>
-                            <ExchangeComparison
-                              current={scope.selection.quote}
-                              returned={change.text}
-                              t={t}
-                              labels={{
-                                original: t.agentBatchOriginal,
-                                proposed: t.agentBatchProposed,
-                              }}
-                            />
-                            {jump && (
-                              <button
-                                className="quiet-button"
-                                onClick={() => {
-                                  try {
-                                    jump(
-                                      turn.proposal!.context,
-                                      scope.selection,
-                                    );
-                                  } catch (failure) {
-                                    notice.report(failure);
-                                  }
-                                }}
-                              >
-                                {t.agentBatchJump}
-                              </button>
-                            )}
-                          </details>
-                        );
-                      })}
-                      {turn.proposal.batch.unresolved.length > 0 && (
-                        <ul className="agent-batch-unresolved">
-                          {turn.proposal.batch.unresolved.flatMap((item) =>
-                            item.commentIds.map((id) => (
-                              <li key={id}>
-                                <span>{t[`agentBatch_${item.reason}`]}</span>:{" "}
-                                {
-                                  turn.proposal!.context.batch!.comments.find(
-                                    (c) => c.id === id,
-                                  )?.text
-                                }
-                              </li>
-                            )),
-                          )}
-                        </ul>
-                      )}
-                    </>
+                          )
+                      : t.agentProposal}
+                  </p>
+                  {turn.outcome ? (
+                    proposalControls(turn)
                   ) : (
-                    <ExchangeComparison
-                      current={turn.proposal.context.selection?.quote ?? ""}
-                      returned={turn.proposal.text}
-                      t={t}
-                    />
+                    <button
+                      className="quiet-button agent-review-link"
+                      onClick={(event) => {
+                        reviewTrigger.current = event.currentTarget;
+                        setChangeIndex(0);
+                        setReviewTurn(turn);
+                      }}
+                    >
+                      {t.agentReviewChanges}
+                    </button>
                   )}
-                  {!turn.proposal.batch && proposalControls(turn)}
                 </section>
               )}
               {(["failed", "cancelled"].includes(turn.status) ||
@@ -1041,16 +999,34 @@ export function AgentConversation({
         </button>
       )}
       <div className="agent-composer">
-        <div className="agent-context-chip" title={contextLabel}>
-          {contextLabel}
-          {clearSelection && (
-            <button
-              className="quiet-button"
-              aria-label={t.agentRemoveQuote}
-              onClick={clearSelection}
-            >
-              ×
-            </button>
+        <div className="agent-context-chip">
+          <span className="agent-document-context" title={documentLabel}>
+            {documentLabel}
+            {quote == null && <> · {t.agentDocumentContext}</>}
+          </span>
+          {quote != null && (
+            <span className="agent-quote-context" title={quote}>
+              <span>
+                {t.agentSelectionContext}: {quote}
+              </span>
+              {clearSelection && (
+                <button
+                  className="quiet-button"
+                  aria-label={t.agentRemoveQuote}
+                  onClick={clearSelection}
+                >
+                  ×
+                </button>
+              )}
+            </span>
+          )}
+          {pendingComments > 0 && (
+            <span className="agent-pending-comments">
+              {t.agentPendingComments.replace(
+                "{count}",
+                String(pendingComments),
+              )}
+            </span>
           )}
         </div>
         {!engine?.available && choice.engineId !== "direct-api" && (
@@ -1102,7 +1078,7 @@ export function AgentConversation({
             }
           }}
         />
-        <div className="agent-toolbar">
+        <div className="agent-toolbar agent-composer-toolbar">
           <div className="agent-add-anchor">
             <button
               className="quiet-button"
@@ -1130,49 +1106,56 @@ export function AgentConversation({
             )}
           </div>
           <select
-            aria-label={t.agentEngine}
-            value={
-              engine?.id ??
-              (choice.engineId === "direct-api" ? "direct-api" : "")
-            }
-            onChange={(event) =>
-              void fresh({ engineId: event.target.value, modelId: "" }).catch(
-                notice.report,
-              )
-            }
+            aria-label={t.agentProviderModel}
+            value={JSON.stringify([
+              choice.engineId,
+              choice.engineId === "direct-api"
+                ? "global-text-default"
+                : (model?.id ?? choice.modelId),
+            ])}
+            onChange={(event) => {
+              const [engineId, modelId] = JSON.parse(event.target.value) as [
+                string,
+                string,
+              ];
+              void fresh({ engineId, modelId }).catch(notice.report);
+            }}
           >
-            {choice.engineId === "direct-api" && (
-              <option value="direct-api">{t.markdownAiWriting}</option>
-            )}
+            <optgroup label={t.markdownAiWriting}>
+              <option
+                value={JSON.stringify(["direct-api", "global-text-default"])}
+              >
+                {t.markdownAiWriting} · {t.aiDefaultModels}
+              </option>
+            </optgroup>
+            {!model &&
+              choice.engineId !== "direct-api" &&
+              (!engine || !!choice.modelId || engine.models.length > 0) && (
+                <option
+                  value={JSON.stringify([choice.engineId, choice.modelId])}
+                  disabled
+                >
+                  {engine?.label ?? choice.engineId} · {t.agentNoModels}
+                </option>
+              )}
             {catalog.engines.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.label}
-              </option>
-            ))}
-          </select>
-          <select
-            aria-label={t.agentModel}
-            value={model?.id ?? ""}
-            onChange={(event) =>
-              void fresh({
-                engineId: engine!.id,
-                modelId: event.target.value,
-              }).catch(notice.report)
-            }
-          >
-            {!model && (
-              <option value="">
-                {choice.engineId === "direct-api"
-                  ? t.aiDefaultModels
-                  : engine?.models.length
-                    ? t.deepseekChooseModel
-                    : t.agentNoModels}
-              </option>
-            )}
-            {engine?.models.map((item) => (
-              <option key={item.id} value={item.id}>
-                {item.label}
-              </option>
+              <optgroup key={item.id} label={item.label}>
+                {item.models.length ? (
+                  item.models.map((entry) => (
+                    <option
+                      key={entry.id}
+                      value={JSON.stringify([item.id, entry.id])}
+                    >
+                      {item.label} · {entry.label}
+                      {!item.available ? ` · ${t.agentUnavailableChoice}` : ""}
+                    </option>
+                  ))
+                ) : (
+                  <option value={JSON.stringify([item.id, ""])}>
+                    {item.label} · {t.agentNoModels}
+                  </option>
+                )}
+              </optgroup>
             ))}
           </select>
           {busy && pendingGeneration ? (
@@ -1189,6 +1172,146 @@ export function AgentConversation({
           )}
         </div>
       </div>
+      {reviewTurn?.proposal &&
+        createPortal(
+          <dialog
+            ref={reviewDialog}
+            className="agent-review-dialog"
+            aria-label={t.agentReviewChanges}
+            onCancel={(event) => {
+              event.preventDefault();
+              dismissReview();
+            }}
+            onClose={() => setReviewTurn(null)}
+          >
+            <header className="agent-review-heading">
+              <div>
+                <h2>{t.agentReviewChanges}</h2>
+                <p className="muted">
+                  {reviewTurn.proposal.context.kind === "outline"
+                    ? t.writingOutline
+                    : t.manuscript}
+                </p>
+              </div>
+              <button
+                autoFocus
+                className="quiet-button"
+                onClick={dismissReview}
+              >
+                {t.close}
+              </button>
+            </header>
+            <div className="agent-review-body">
+              {(() => {
+                const proposal = reviewTurn.proposal!;
+                const changes = proposal.batch?.changes;
+                const change = changes?.[changeIndex];
+                const scope = change
+                  ? proposal.context.batch?.scopes.find(
+                      (item) => item.id === change.scopeId,
+                    )
+                  : undefined;
+                const selection =
+                  scope?.selection ?? proposal.context.selection;
+                const count = changes?.length ?? 1;
+                return (
+                  <>
+                    <nav
+                      className="agent-review-navigation"
+                      aria-label={t.agentChangeNavigation}
+                    >
+                      <button
+                        disabled={changeIndex === 0}
+                        onClick={() => setChangeIndex(changeIndex - 1)}
+                      >
+                        {t.agentPreviousChange}
+                      </button>
+                      <span>
+                        {t.agentChangePosition
+                          .replace(
+                            "{current}",
+                            String(count ? changeIndex + 1 : 0),
+                          )
+                          .replace("{total}", String(count))}
+                      </span>
+                      <button
+                        disabled={changeIndex + 1 >= count}
+                        onClick={() => setChangeIndex(changeIndex + 1)}
+                      >
+                        {t.agentNextChange}
+                      </button>
+                    </nav>
+                    {scope && (
+                      <ul className="agent-batch-comments">
+                        {scope.commentIds.map((id) => (
+                          <li key={id}>
+                            {
+                              proposal.context.batch?.comments.find(
+                                (item) => item.id === id,
+                              )?.text
+                            }
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                    {count > 0 && (
+                      <ExchangeComparison
+                        current={selection?.quote ?? ""}
+                        returned={change?.text ?? proposal.text}
+                        t={t}
+                        labels={{
+                          original: t.agentBatchOriginal,
+                          proposed: t.agentBatchProposed,
+                        }}
+                      />
+                    )}
+                    {jump && selection && count > 0 && (
+                      <button
+                        className="quiet-button"
+                        onClick={() => {
+                          try {
+                            // Leave the native top layer before focusing the original editor.
+                            reviewDialog.current?.close();
+                            setReviewTurn(null);
+                            jump(proposal.context, selection);
+                          } catch (failure) {
+                            notice.report(failure);
+                          }
+                        }}
+                      >
+                        {t.agentJumpOriginal}
+                      </button>
+                    )}
+                    {!!proposal.batch?.unresolved.length && (
+                      <ul className="agent-batch-unresolved">
+                        {proposal.batch.unresolved.flatMap((item) =>
+                          item.commentIds.map((id) => (
+                            <li key={id}>
+                              <span>{t[`agentBatch_${item.reason}`]}</span>:{" "}
+                              {
+                                proposal.context.batch?.comments.find(
+                                  (comment) => comment.id === id,
+                                )?.text
+                              }
+                            </li>
+                          )),
+                        )}
+                      </ul>
+                    )}
+                  </>
+                );
+              })()}
+            </div>
+            <footer className="agent-review-footer">
+              {!!reviewTurn.error && (
+                <p role="status">{errorMessage(reviewTurn.error, t)}</p>
+              )}
+              <p className="muted">{t.agentWholeProposal}</p>
+              {proposalControls(reviewTurn)}
+            </footer>
+          </dialog>,
+          document.body,
+        )}
     </div>
   );
 }
