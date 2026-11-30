@@ -30,6 +30,17 @@ import { agentAttachment, proposalText, type AgentCapture } from "./context";
 import { AgentSessionDetails } from "./AgentSessionDetails";
 import { conversationDefaults, type AgentCatalog } from "./catalog";
 
+function requestsDraft(text: string) {
+  return (
+    /^(?:嗯[，,\s]*)?(?:那么|那就)?[，,\s]*(?:请|帮我|请帮我)?(?:根据|按照|基于)大纲(?:生成|写出|写)(?:文稿|初稿|稿件)(?:吧)?[。！!]?$/u.test(
+      text.trim(),
+    ) ||
+    /^(?:please\s+)?(?:(?:write|generate|draft)\s+(?:(?:a|the)\s+)?(?:manuscript|draft)\s+(?:from|based on|using)|write from)\s+(?:the\s+)?outline[.!]?$/i.test(
+      text.trim(),
+    )
+  );
+}
+
 type Turn = {
   instruction: string;
   createdAt: number;
@@ -64,6 +75,8 @@ export function AgentConversation({
   generate,
   openGeneration,
   review,
+  draftAction,
+  generationBusy,
 }: {
   client: ExternalWritingClient | undefined;
   catalog: AgentCatalog;
@@ -92,6 +105,8 @@ export function AgentConversation({
   ) => Promise<boolean>;
   openGeneration: (generation: AgentGeneration) => Promise<void>;
   review?: ReactNode;
+  draftAction?: { current: (() => void) | null };
+  generationBusy?: (busy: boolean) => void;
 }) {
   const preferences = useSyncExternalStore(
     applicationPreferences.subscribe,
@@ -105,6 +120,7 @@ export function AgentConversation({
     engineId: string;
     modelId: string;
   } | null>(null);
+  const choiceEpoch = useRef(0);
   const choice = explicitChoice ?? defaults;
   const engine = catalog.engines.find((e) => e.id === choice.engineId);
   const model =
@@ -271,11 +287,12 @@ export function AgentConversation({
       }
     }
   }
-  async function load(id: string) {
+  async function load(id: string, preserveChoice = false) {
     if (!client) return;
     detach();
     setPendingGeneration(null);
     const identity = generation.current;
+    const selectedEpoch = choiceEpoch.current;
     setBusy(true);
     try {
       await client.conversationAction?.(projectId, id, {
@@ -288,7 +305,15 @@ export function AgentConversation({
       if (!mounted.current || generation.current !== identity) return;
       session.current = owner;
       setTitle(owner.title);
-      setChoice({ engineId: owner.engineId, modelId: owner.modelId });
+      if (!preserveChoice && choiceEpoch.current === selectedEpoch) {
+        const latest = [...owner.turns]
+          .reverse()
+          .find((turn) => turn.engineId && turn.modelId);
+        setChoice({
+          engineId: latest?.engineId ?? owner.engineId,
+          modelId: latest?.modelId ?? owner.modelId,
+        });
+      }
       const loaded: Turn[] = owner.turns.map((turn) => ({
         instruction: turn.instruction,
         createdAt: turn.createdAt,
@@ -350,7 +375,7 @@ export function AgentConversation({
     window.addEventListener("pointerdown", close);
     return () => window.removeEventListener("pointerdown", close);
   }, [historyOpen]);
-  async function fresh(next: typeof choice | null = null) {
+  async function fresh() {
     detach();
     session.current = null;
     setBusy(false);
@@ -358,7 +383,7 @@ export function AgentConversation({
     setGenerations([]);
     setPendingGeneration(null);
     setTitle("");
-    setChoice(next);
+    setChoice(null);
     setHistoryOpen(false);
     await client?.conversationAction?.(projectId, "new", {
       action: "new",
@@ -385,15 +410,15 @@ export function AgentConversation({
       throw new ApiError("AGENT_CONTEXT_STALE");
     }
     session.current = created;
-    setChoice({ engineId: created.engineId, modelId: created.modelId });
     return created;
   }
   async function send(retry?: Turn) {
     if (
       running.current ||
       !client ||
-      !engine?.available ||
-      !model ||
+      ((!engine?.available || !model) &&
+        !composition.composing &&
+        !requestsDraft(retry?.instruction ?? textRef.current)) ||
       (!composition.composing &&
         !(retry?.instruction ?? textRef.current).trim())
     )
@@ -420,6 +445,11 @@ export function AgentConversation({
           if (!valid()) return;
           const instruction = retry?.instruction ?? textRef.current;
           if (!instruction.trim()) return;
+          if (!retry && requestsDraft(instruction)) {
+            await runGeneration("draft", undefined, true);
+            return;
+          }
+          if (!engine?.available || !model) return;
           const epoch = draftEpoch.current;
           turn = {
             instruction,
@@ -448,6 +478,8 @@ export function AgentConversation({
             requestId: crypto.randomUUID(),
             instruction,
             attachment,
+            engineId: engine.id,
+            modelId: model.id,
             ...(client.requestDetails &&
             applicationPreferences.getSnapshot().agentRequestCapture
               ? { captureRequest: true }
@@ -530,17 +562,29 @@ export function AgentConversation({
       setBusy(false);
     }
   }
-  async function runGeneration(kind: "outline" | "draft") {
-    if (running.current) return;
+  useEffect(() => {
+    if (draftAction)
+      draftAction.current = () => void runGeneration("draft", "");
+    return () => {
+      if (draftAction) draftAction.current = null;
+    };
+  });
+  async function runGeneration(
+    kind: "outline" | "draft",
+    suppliedBrief?: string,
+    reserved = false,
+  ) {
+    if (running.current && !reserved) return;
     const identity = generation.current;
     running.current = true;
     setBusy(true);
     setMore(false);
+    generationBusy?.(true);
     currentTurn.current = null;
     setPendingGeneration({
       id: `pending-${crypto.randomUUID()}`,
       kind,
-      instruction: textRef.current,
+      instruction: suppliedBrief ?? textRef.current,
       status: "running",
       text: "",
       errorCode: null,
@@ -553,7 +597,7 @@ export function AgentConversation({
         `agent:generation:${crypto.randomUUID()}`,
         async () => {
           if (!mounted.current || generation.current !== identity) return;
-          const brief = textRef.current,
+          const brief = suppliedBrief ?? textRef.current,
             epoch = draftEpoch.current;
           setPendingGeneration(
             (current) => current && { ...current, instruction: brief },
@@ -567,18 +611,18 @@ export function AgentConversation({
           const conversation = session.current;
           if (!conversation) throw new ApiError("AGENT_CONTEXT_STALE");
           if (mounted.current && generation.current === identity) {
-            if (epoch === draftEpoch.current) {
+            if (suppliedBrief === undefined && epoch === draftEpoch.current) {
               setText("");
               textRef.current = "";
             }
-            await load(conversation.id);
+            await load(conversation.id, true);
           }
         },
       );
     } catch (failure) {
       if (mounted.current && generation.current === identity) {
         notice.report(failure);
-        if (session.current) await load(session.current.id);
+        if (session.current) await load(session.current.id, true);
       }
     } finally {
       if (mounted.current && generation.current === identity) {
@@ -587,6 +631,7 @@ export function AgentConversation({
       }
       if (mounted.current && generation.current === identity)
         setPendingGeneration(null);
+      if (mounted.current) generationBusy?.(false);
       void refreshHistory().catch(notice.report);
     }
   }
@@ -990,6 +1035,11 @@ export function AgentConversation({
                   ? t.markdownGenerateOutline
                   : t.markdownGenerateDraft}
               </strong>
+              {entry.modelId && (
+                <p className="muted">
+                  {entry.engineId} · {entry.modelId}
+                </p>
+              )}
               {entry.instruction && (
                 <p className="agent-instruction">{entry.instruction}</p>
               )}
@@ -1170,7 +1220,8 @@ export function AgentConversation({
                 string,
                 string,
               ];
-              void fresh({ engineId, modelId }).catch(notice.report);
+              choiceEpoch.current++;
+              setChoice({ engineId, modelId });
             }}
           >
             <optgroup label={t.markdownAiWriting}>
@@ -1216,7 +1267,10 @@ export function AgentConversation({
             <button onClick={() => void stop()}>{t.agentStop}</button>
           ) : (
             <button
-              disabled={!engine?.available || !model || !text.trim()}
+              disabled={
+                !text.trim() ||
+                ((!engine?.available || !model) && !requestsDraft(text))
+              }
               onClick={() => void send()}
             >
               {t.agentSend}

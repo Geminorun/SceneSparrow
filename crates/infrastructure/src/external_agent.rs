@@ -797,6 +797,113 @@ mod conversation_tests {
         );
     }
     #[test]
+    fn wwp_ac02_actual_models_and_matching_payloads_survive_reopen_with_legacy_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(MarkdownProjects::open(root.path()).unwrap());
+        let project = store.create("Saved source".into()).unwrap();
+        let sessions = AgentSessions::new(store.clone(), Arc::new(Fixture));
+        let owner = sessions
+            .create(
+                &project.project_id,
+                AgentCreateSession {
+                    request_id: "create".into(),
+                    engine_id: "codex".into(),
+                    model_id: "legacy-model".into(),
+                },
+            )
+            .unwrap();
+        let request = AgentSendTurn {
+            request_id: "switched".into(),
+            instruction: "Question".into(),
+            capture_request: Some(true),
+            engine_id: Some("deepseek".into()),
+            model_id: Some("deepseek-v4-pro".into()),
+            attachment: AgentAttachment {
+                research: None,
+                kind: MarkdownDocumentKind::Manuscript,
+                revision: Some(project.revision.clone()),
+                source_digest: project.revision.clone(),
+                selection: None,
+                buffer: None,
+            },
+        };
+        let (turn, _) = sessions
+            .start(&project.project_id, &owner.id, request.clone())
+            .unwrap();
+        let payload = |model: &str| AgentRequestPayload {
+            engine_id: "deepseek".into(),
+            model_id: model.into(),
+            instructions: "Instructions".into(),
+            text: "Captured source".into(),
+        };
+        sessions
+            .emit(
+                &project.project_id,
+                &owner.id,
+                &turn.id,
+                AgentDelta::Request(payload("legacy-model")),
+            )
+            .unwrap();
+        assert!(
+            sessions
+                .request_details(&project.project_id, &owner.id, &turn.id)
+                .unwrap()
+                .request
+                .is_none()
+        );
+        sessions
+            .emit(
+                &project.project_id,
+                &owner.id,
+                &turn.id,
+                AgentDelta::Request(payload("deepseek-v4-pro")),
+            )
+            .unwrap();
+        sessions
+            .release_dispatch(&project.project_id, &owner.id, &turn.id)
+            .unwrap();
+        sessions
+            .finish(
+                &project.project_id,
+                &owner.id,
+                &turn.id,
+                Ok(AgentOutput {
+                    changes: None,
+                    replacement: None,
+                    reply: "Answer".into(),
+                }),
+            )
+            .unwrap();
+        drop(sessions);
+        let reopened = AgentSessions::new(store.clone(), Arc::new(Fixture));
+        let details = reopened
+            .request_details(&project.project_id, &owner.id, &turn.id)
+            .unwrap();
+        assert_eq!(details.engine_id.as_deref(), Some("deepseek"));
+        assert_eq!(details.model_id.as_deref(), Some("deepseek-v4-pro"));
+        assert_eq!(details.request, Some(payload("deepseek-v4-pro")));
+        assert!(
+            reopened
+                .start(&project.project_id, &owner.id, request)
+                .unwrap()
+                .1
+                .is_none()
+        );
+        drop(reopened);
+        let mut legacy = store
+            .load_conversation(&project.project_id, &owner.id)
+            .unwrap();
+        legacy.turns[0].engine_id = None;
+        legacy.turns[0].model_id = None;
+        store.save_conversation(&legacy).unwrap();
+        let reopened = AgentSessions::new(store, Arc::new(Fixture));
+        let details = reopened
+            .request_details(&project.project_id, &owner.id, &turn.id)
+            .unwrap();
+        assert_eq!(details.engine_id.as_deref(), Some("codex"));
+        assert_eq!(details.model_id.as_deref(), Some("legacy-model"));
+    }
+    #[test]
     fn mai_ac08_request_capture_is_opt_in_bounded_durable_and_does_not_fail_the_turn() {
         let root = tempfile::tempdir().unwrap();
         let store = Arc::new(MarkdownProjects::open(root.path()).unwrap());
@@ -821,6 +928,8 @@ mod conversation_tests {
         let mut turns = vec![];
         for n in 0..19 {
             let request = AgentSendTurn {
+                engine_id: None,
+                model_id: None,
                 request_id: format!("turn-{n}"),
                 capture_request: if n == 0 { None } else { Some(true) },
                 instruction: "Question".into(),
@@ -951,6 +1060,8 @@ mod conversation_tests {
                 &project.project_id,
                 &owner.id,
                 AgentSendTurn {
+                    engine_id: None,
+                    model_id: None,
                     request_id: "capture-failure".into(),
                     capture_request: Some(true),
                     instruction: "Question again".into(),
@@ -1021,6 +1132,8 @@ mod conversation_tests {
             )
             .unwrap();
         let request = |id: &str| AgentSendTurn {
+            engine_id: None,
+            model_id: None,
             capture_request: None,
             request_id: id.into(),
             instruction: "First instruction 中文".into(),
@@ -1081,6 +1194,8 @@ mod conversation_tests {
                 &project.project_id,
                 &owner.id,
                 AgentGeneration {
+                    engine_id: None,
+                    model_id: None,
                     id: "generation".into(),
                     kind: AgentGenerationKind::Outline,
                     instruction: "Outline brief".into(),
@@ -1171,6 +1286,8 @@ mod conversation_tests {
                 project,
                 &owner.id,
                 AgentSendTurn {
+                    engine_id: None,
+                    model_id: None,
                     capture_request: None,
                     request_id: "discard-turn".into(),
                     instruction: "Discard this".into(),
@@ -1308,6 +1425,8 @@ mod batch_tests {
                 &doc.project_id,
                 &owner.id,
                 AgentSendTurn {
+                    engine_id: None,
+                    model_id: None,
                     capture_request: None,
                     request_id: "send".into(),
                     instruction: "Revise this draft".into(),

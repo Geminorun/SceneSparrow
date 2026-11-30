@@ -2251,6 +2251,20 @@ pub struct AgentSendTurn {
         deserialize_with = "present_nonnull"
     )]
     pub capture_request: Option<bool>,
+    #[serde(
+        rename = "engineId",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nonnull"
+    )]
+    pub engine_id: Option<String>,
+    #[serde(
+        rename = "modelId",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nonnull"
+    )]
+    pub model_id: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2316,6 +2330,20 @@ pub struct AgentTurn {
     pub attachment: AgentAttachment,
     #[serde(rename = "createdAt")]
     pub created_at: i64,
+    #[serde(
+        rename = "engineId",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nonnull"
+    )]
+    pub engine_id: Option<String>,
+    #[serde(
+        rename = "modelId",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nonnull"
+    )]
+    pub model_id: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2483,6 +2511,20 @@ pub struct AgentGeneration {
     pub outline_revision: Option<String>,
     #[serde(rename = "createdAt")]
     pub created_at: i64,
+    #[serde(
+        rename = "engineId",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nonnull"
+    )]
+    pub engine_id: Option<String>,
+    #[serde(
+        rename = "modelId",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nonnull"
+    )]
+    pub model_id: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2759,6 +2801,20 @@ pub struct AgentRequestDetails {
     pub status: AgentTurnStatus,
     #[serde(rename = "request", deserialize_with = "required_nullable")]
     pub request: Option<AgentRequestPayload>,
+    #[serde(
+        rename = "engineId",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nonnull"
+    )]
+    pub engine_id: Option<String>,
+    #[serde(
+        rename = "modelId",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nonnull"
+    )]
+    pub model_id: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AiCategory {

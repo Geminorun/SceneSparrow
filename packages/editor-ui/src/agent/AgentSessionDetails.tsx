@@ -113,7 +113,8 @@ export function AgentSessionDetails({
         <option value="">{t.agentSessionJson}</option>
         {session?.turns.map((turn, index) => (
           <option key={turn.id} value={turn.id}>
-            {index + 1} · {session.engineId} · {session.modelId} ·{" "}
+            {index + 1} · {turn.engineId ?? session.engineId} ·{" "}
+            {turn.modelId ?? session.modelId} ·{" "}
             {t[`agentStatus_${turn.status}`]} · {turn.instruction.slice(0, 60)}
           </option>
         ))}

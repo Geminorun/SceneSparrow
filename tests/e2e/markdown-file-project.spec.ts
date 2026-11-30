@@ -521,10 +521,13 @@ test("@web-smoke WFW-AC03: generate directly into the outline and review drafts 
   await manuscript(page);
   await expect(editor(page)).toHaveText("Original saved manuscript");
   await page
-    .locator(".writing-view-switch")
+    .locator(".agent-turn")
+    .last()
     .getByRole("button", { name: "Draft preview", exact: true })
     .click();
-  await preview.getByRole("button", { name: "Close", exact: true }).click();
+  await preview
+    .getByRole("button", { name: "Back to manuscript", exact: true })
+    .click();
   expect((await savedFile(page)).text).toBe("Original saved manuscript");
   await generateFromComposer(page, "draft");
   await preview.getByRole("button", { name: "Use Draft", exact: true }).click();
@@ -2431,3 +2434,97 @@ for (const kind of ["manuscript", "outline"] as const) {
     await expect(target.locator("h1")).toHaveText("保留标题");
   });
 }
+
+test("WWP-AC01 visible draft actions read locked outlines and preserve composer input", async ({
+  page,
+}) => {
+  let release!: (text: string) => void;
+  const held = new Promise<string>((resolve) => {
+    release = resolve;
+  });
+  const submitted = await mockWriting(page, () => held);
+  await page.goto("/");
+  await preferences(page, "off");
+  await outlineTab(page);
+  await outlineEditor(page).fill("# Locked plan\n\n- Opening");
+  await save(page);
+  await expect(page.getByTestId("save-status")).toHaveText("Saved");
+  const outline = await outlineFile(page);
+  const { sourceBlocks } =
+    await import("../../packages/editor-ui/src/markdown/source-projection");
+  const block = sourceBlocks(outline.text)[0]!;
+  const locked = await page.request.post(
+    `/api/v1/markdown-projects/${projectId(page)}/documents/outline/annotations`,
+    {
+      data: {
+        action: "lock",
+        revision: outline.revision,
+        ranges: [
+          {
+            start: Buffer.byteLength(outline.text.slice(0, block.start)),
+            end: Buffer.byteLength(outline.text.slice(0, block.end)),
+          },
+        ],
+      },
+    },
+  );
+  expect(locked.ok()).toBe(true);
+  await page.reload();
+  await outlineTab(page);
+  await expect(
+    outlineEditor(page).locator(".markdown-locked-block"),
+  ).toHaveCount(1);
+  const composer = page.getByRole("textbox", {
+    name: "Message to Agent",
+    exact: true,
+  });
+  await composer.fill("Unrelated unsent message 中文");
+  await page
+    .getByRole("button", { name: "Close assistant", exact: true })
+    .click();
+  const action = page.getByRole("button", {
+    name: "Write from outline",
+    exact: true,
+  });
+  await action.evaluate((button) => {
+    (button as HTMLButtonElement).click();
+    (button as HTMLButtonElement).click();
+  });
+  await expect.poll(() => submitted.length).toBe(1);
+  await expect(action).toBeDisabled();
+  await expect(
+    page.locator(".manuscript-header").getByRole("status").last(),
+  ).toHaveText("Generating… You can keep writing.");
+  expect(submitted[0].brief).toBe("");
+  expect(submitted[0].outline).toBe(outline.text);
+  await manuscript(page);
+  release("# Draft from locked outline");
+  await page
+    .getByRole("button", { name: "Open assistant", exact: true })
+    .click();
+  await expect(composer).toHaveValue("Unrelated unsent message 中文");
+  await expect(page.locator("#markdown-editor")).toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "Draft preview", exact: true }),
+  ).not.toBeVisible();
+  await page
+    .locator(".agent-turn")
+    .getByRole("button", { name: "Draft preview", exact: true })
+    .click();
+  const draft = page.getByRole("region", {
+    name: "Draft preview",
+    exact: true,
+  });
+  await expect(draft).toContainText("Draft from locked outline");
+  await draft
+    .getByRole("button", { name: "Back to manuscript", exact: true })
+    .click();
+  await page
+    .getByRole("button", { name: "Write from outline", exact: true })
+    .click();
+  await expect.poll(() => submitted.length).toBe(2);
+  await expect(draft).toBeVisible();
+  await draft.getByRole("button", { name: "Use Draft", exact: true }).click();
+  await expect(editor(page)).toContainText("Draft from locked outline");
+  await expect(composer).toHaveValue("Unrelated unsent message 中文");
+});

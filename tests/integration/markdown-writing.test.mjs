@@ -339,8 +339,17 @@ async function writingFlow(harness) {
         text: "# User-edited outline\n\n- A different ending",
       })
     ).data;
+    const conversationPath = `/markdown-projects/${project.projectId}/agent/sessions`;
+    const conversation = (
+      await req(conversationPath, {
+        requestId: randomUUID(),
+        engineId: "direct-api",
+        modelId: "unverified-selection",
+      })
+    ).data;
     const draftAction = {
       ...action,
+      conversationId: conversation.id,
       actionId: randomUUID(),
       kind: "draft",
       brief: "",
@@ -366,6 +375,20 @@ async function writingFlow(harness) {
       /Untrusted caller/,
     );
     const draft = (await drafted).data.text;
+    const recorded = (await req(`${conversationPath}/${conversation.id}`)).data;
+    const generation = recorded.generations.find(
+      (entry) => entry.id === draftAction.actionId,
+    );
+    assert.equal(generation.engineId, harness ? "deepseek" : "direct-api");
+    assert.equal(generation.modelId, "file-writer");
+    assert.equal(recorded.modelId, "unverified-selection");
+    assert.deepEqual((await req(path, draftAction)).data.text, draft);
+    const replayed = (await req(`${conversationPath}/${conversation.id}`)).data;
+    assert.equal(
+      replayed.generations.find((entry) => entry.id === draftAction.actionId)
+        .modelId,
+      "file-writer",
+    );
     const manuscript = join(root, project.projectId, "manuscript.md");
     assert.equal(await readFile(manuscript, "utf8"), project.text);
     assert.equal(
@@ -379,6 +402,7 @@ async function writingFlow(harness) {
     );
     assert.equal(await readFile(manuscript, "utf8"), output);
     assert.deepEqual((await readdir(join(root, project.projectId))).sort(), [
+      "conversations",
       "manuscript.md",
       "outline.md",
       "project.json",

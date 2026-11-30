@@ -179,6 +179,10 @@ export function MarkdownWorkspace({
   const [view, setView] = useState<
     "manuscript" | "outline" | "draft" | "exchange"
   >("manuscript");
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const draftAction = useRef<(() => void) | null>(null);
+  const [writingBusy, setWritingBusy] = useState(false);
   const settings = useRef<HTMLDialogElement>(null);
   const sourceDialog = useRef<HTMLDialogElement>(null);
   const sourceInput = useRef<HTMLTextAreaElement>(null);
@@ -241,6 +245,7 @@ export function MarkdownWorkspace({
     setExchange(null);
     setSeparateProject(null);
     setView("manuscript");
+    setWritingBusy(false);
     setSelections({ manuscript: null, outline: null });
     setAgentAttachment(null);
     setAnnotations({
@@ -991,6 +996,7 @@ export function MarkdownWorkspace({
     brief: string,
     conversation: () => Promise<string>,
   ) {
+    const originView = view;
     const context = await prepareWriting(kind);
     if (
       kind === "outline" &&
@@ -1030,7 +1036,7 @@ export function MarkdownWorkspace({
     else {
       draftRef.current = candidate;
       setDraft(candidate);
-      setView("draft");
+      if (viewRef.current === originView) setView("draft");
     }
     return true;
   }
@@ -1760,6 +1766,8 @@ export function MarkdownWorkspace({
                                 .run();
                           }}
                           generate={generateInConversation}
+                          draftAction={draftAction}
+                          generationBusy={setWritingBusy}
                           openGeneration={openGeneration}
                           review={
                             <MarkdownReview
@@ -1833,7 +1841,7 @@ export function MarkdownWorkspace({
                     aria-label={t.writingView}
                   >
                     <button
-                      aria-pressed={view === "manuscript"}
+                      aria-pressed={view === "manuscript" || view === "draft"}
                       onMouseDown={(event) => event.preventDefault()}
                       onClick={() => setView("manuscript")}
                     >
@@ -1846,14 +1854,6 @@ export function MarkdownWorkspace({
                     >
                       {t.writingOutline}
                     </button>
-                    {draft && (
-                      <button
-                        aria-pressed={view === "draft"}
-                        onClick={() => setView("draft")}
-                      >
-                        {t.markdownDraftPreview}
-                      </button>
-                    )}
                     {exchange && (
                       <button
                         aria-pressed={view === "exchange"}
@@ -1892,6 +1892,18 @@ export function MarkdownWorkspace({
                       )}
                     </div>
                   </div>
+                  {writingBusy && (
+                    <span role="status">{t.markdownWritingProgress}</span>
+                  )}
+                  {view === "outline" && outlineText.trim() && (
+                    <button
+                      className="primary-button"
+                      disabled={writingBusy}
+                      onClick={() => draftAction.current?.()}
+                    >
+                      {t.markdownWriteFromOutline}
+                    </button>
+                  )}
                   {(view === "outline" || view === "manuscript") && (
                     <button
                       type="button"
@@ -2051,6 +2063,15 @@ export function MarkdownWorkspace({
                   hidden={view !== "manuscript"}
                   inert={view !== "manuscript"}
                 >
+                  {current && !current.text.trim() && outlineText.trim() && (
+                    <button
+                      className="primary-button"
+                      disabled={writingBusy}
+                      onClick={() => draftAction.current?.()}
+                    >
+                      {t.markdownWriteFromOutline}
+                    </button>
+                  )}
                   {current &&
                     (projection ? (
                       <MarkdownEditor
@@ -2167,16 +2188,21 @@ export function MarkdownWorkspace({
                   >
                     <div className="dialog-heading">
                       <h2>{t.markdownDraftPreview}</h2>
-                      <button
-                        disabled={applying}
-                        onClick={() => {
-                          draftRef.current = null;
-                          setDraft(null);
-                          setView("manuscript");
-                        }}
-                      >
-                        {t.close}
-                      </button>
+                      <div className="agent-toolbar">
+                        <button
+                          disabled={applying}
+                          onClick={() => setView("manuscript")}
+                        >
+                          {t.markdownBackToManuscript}
+                        </button>
+                        <button
+                          className="primary-button"
+                          disabled={applying || draftChanged(draft)}
+                          onClick={() => void useDraft()}
+                        >
+                          {t.markdownUseDraft}
+                        </button>
+                      </div>
                     </div>
                     <p>{t.markdownDraftHelp}</p>
                     {draftChanged(draft) && (
@@ -2185,12 +2211,6 @@ export function MarkdownWorkspace({
                       </p>
                     )}
                     <MarkdownPreview text={draft.text} />
-                    <button
-                      disabled={applying || draftChanged(draft)}
-                      onClick={() => void useDraft()}
-                    >
-                      {t.markdownUseDraft}
-                    </button>
                   </section>
                 )}
               </WorkspacePane>

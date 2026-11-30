@@ -245,7 +245,7 @@ test("EWA-AC03 stopped streams ignore late proposals; caret questions and explic
   expect(sends[0].body.requestId).not.toBe(sends[1].body.requestId);
 });
 
-test("EWA-AC05 global defaults, conversation model and changing engine start fresh sessions", async ({
+test("WWP-AC02 global defaults and model changes preserve the current session", async ({
   page,
 }) => {
   await setup(page);
@@ -268,19 +268,21 @@ test("EWA-AC05 global defaults, conversation model and changing engine start fre
   await page
     .getByRole("combobox", { name: "Provider and model" })
     .selectOption(JSON.stringify(["codex", "openai.gpt-5.4"]));
-  await expect(page.locator(".agent-turn")).toHaveCount(0);
+  await expect(page.locator(".agent-turn")).toHaveCount(1);
   await page
     .getByRole("combobox", { name: "Provider and model" })
     .selectOption(JSON.stringify(["codex", "openai.gpt-5.4-mini"]));
   await send(page, "New model question");
   await expect(
     page.getByText("Authoritative final reply", { exact: true }),
-  ).toBeVisible();
+  ).toHaveCount(2);
   const created = await calls(page, "create");
   expect(created.map((c) => [c.body.engineId, c.body.modelId])).toEqual([
     ["claude", "sonnet"],
-    ["codex", "openai.gpt-5.4-mini"],
   ]);
+  const sends = await calls(page, "send");
+  expect(sends[1].body.engineId).toBe("codex");
+  expect(sends[1].body.modelId).toBe("openai.gpt-5.4-mini");
   expect(await calls(page, "close")).toHaveLength(0);
 });
 

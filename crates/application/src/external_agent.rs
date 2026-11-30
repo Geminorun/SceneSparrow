@@ -341,6 +341,8 @@ impl AgentSessions {
                 }
                 let request = AgentSendTurn {
                     capture_request: None,
+                    engine_id: view.engine_id.clone(),
+                    model_id: view.model_id.clone(),
                     request_id: view.request_id.clone(),
                     instruction: view.instruction.clone(),
                     attachment: view.attachment.clone(),
@@ -645,12 +647,20 @@ impl AgentSessions {
             .iter()
             .find(|t| t.id == turn)
             .ok_or("AGENT_TURN_NOT_FOUND")?;
+        let engine_id = saved.engine_id.as_deref().unwrap_or(&view.engine_id);
+        let model_id = saved.model_id.as_deref().unwrap_or(&view.model_id);
+        let request = self
+            .documents
+            .load_request(project, id, turn)?
+            .filter(|payload| payload.engine_id == engine_id && payload.model_id == model_id);
         Ok(AgentRequestDetails {
             project_id: project.into(),
             session_id: id.into(),
             turn_id: turn.into(),
             status: saved.status.clone(),
-            request: self.documents.load_request(project, id, turn)?,
+            engine_id: Some(engine_id.into()),
+            model_id: Some(model_id.into()),
+            request,
         })
     }
     pub fn start(
@@ -673,6 +683,11 @@ impl AgentSessions {
             // Capture preferences never change a paid request's identity, including after restart.
             return if t.request.instruction == request.instruction
                 && t.request.attachment == request.attachment
+                && request.engine_id.is_some() == request.model_id.is_some()
+                && t.view.engine_id.as_deref().unwrap_or(&s.view.engine_id)
+                    == request.engine_id.as_deref().unwrap_or(&s.view.engine_id)
+                && t.view.model_id.as_deref().unwrap_or(&s.view.model_id)
+                    == request.model_id.as_deref().unwrap_or(&s.view.model_id)
             {
                 Ok((t.view.clone(), None))
             } else {
@@ -728,11 +743,25 @@ impl AgentSessions {
         if retained + bytes > MAX_SESSION_BYTES {
             return Err("AGENT_SESSION_LIMIT");
         }
-        self.adapter.check(&s.view.engine_id, &s.view.model_id)?;
+        let (engine_id, model_id) = match (&request.engine_id, &request.model_id) {
+            (Some(engine), Some(model))
+                if identifier(engine)
+                    && valid_text(model, 128)
+                    && !model.trim().is_empty()
+                    && !model.chars().any(char::is_control) =>
+            {
+                (engine.clone(), model.clone())
+            }
+            (None, None) => (s.view.engine_id.clone(), s.view.model_id.clone()),
+            _ => return Err("AGENT_REQUEST_INVALID"),
+        };
+        self.adapter.check(&engine_id, &model_id)?;
         if s.view.title.is_empty() {
             s.view.title = request.instruction.trim().chars().take(60).collect();
         }
         let view = AgentTurn {
+            engine_id: Some(engine_id.clone()),
+            model_id: Some(model_id.clone()),
             id: Uuid::new_v4().to_string(),
             request_id: request.request_id.clone(),
             context: captured.context,
@@ -797,8 +826,8 @@ impl AgentSessions {
                         .map(|(_, h)| h)
                         .collect()
                 },
-                engine_id: s.view.engine_id.clone(),
-                model_id: s.view.model_id.clone(),
+                engine_id,
+                model_id,
                 session_id: id.into(),
                 turn_id: view.id.clone(),
                 instruction: request.instruction.clone(),
@@ -916,8 +945,8 @@ impl AgentSessions {
         if let AgentDelta::Request(payload) = &delta {
             // Optional diagnostics must never affect an already written provider request.
             if t.request.capture_request == Some(true)
-                && payload.engine_id == s.view.engine_id
-                && payload.model_id == s.view.model_id
+                && payload.engine_id == t.view.engine_id.as_deref().unwrap_or(&s.view.engine_id)
+                && payload.model_id == t.view.model_id.as_deref().unwrap_or(&s.view.model_id)
                 && matches!(payload.engine_id.as_str(), "codex" | "deepseek")
                 && valid_text(&payload.text, 512 * 1024)
                 && valid_text(&payload.instructions, 16 * 1024)
@@ -1302,6 +1331,8 @@ mod tests {
     }
     fn request() -> AgentSendTurn {
         AgentSendTurn {
+            engine_id: None,
+            model_id: None,
             capture_request: None,
             request_id: "turn".into(),
             instruction: "Question".into(),
@@ -1506,6 +1537,63 @@ mod tests {
                     .is_some()
             );
         }
+    }
+    #[test]
+    fn wwp_ac02_turn_models_preserve_context_and_deduplicate_before_dispatch() {
+        let sessions = AgentSessions::new(Arc::new(Documents), Arc::new(Adapter::default()));
+        let owner = create(&sessions, 0);
+        let legacy = request();
+        let (first, _) = sessions
+            .start("project", &owner.id, legacy.clone())
+            .unwrap();
+        sessions
+            .release_dispatch("project", &owner.id, &first.id)
+            .unwrap();
+        sessions
+            .finish(
+                "project",
+                &owner.id,
+                &first.id,
+                Ok(AgentOutput {
+                    reply: "Earlier context".into(),
+                    replacement: None,
+                    changes: None,
+                }),
+            )
+            .unwrap();
+        let mut next = request();
+        next.request_id = "pro-turn".into();
+        next.engine_id = Some("deepseek".into());
+        next.model_id = Some("deepseek-v4-pro".into());
+        let (turn, dispatch) = sessions.start("project", &owner.id, next.clone()).unwrap();
+        let input = dispatch.unwrap().input;
+        assert_eq!(input.engine_id, "deepseek");
+        assert_eq!(input.model_id, "deepseek-v4-pro");
+        assert_eq!(input.history[0].reply, "Earlier context");
+        assert_eq!(turn.model_id.as_deref(), Some("deepseek-v4-pro"));
+        assert!(
+            sessions
+                .start("project", &owner.id, next.clone())
+                .unwrap()
+                .1
+                .is_none()
+        );
+        next.model_id = Some("deepseek-flash".into());
+        assert_eq!(
+            sessions.start("project", &owner.id, next).err(),
+            Some("AGENT_REQUEST_CONFLICT")
+        );
+        let view = sessions.read("project", &owner.id).unwrap();
+        assert_eq!(view.engine_id, owner.engine_id);
+        assert_eq!(view.model_id, owner.model_id);
+        assert_eq!(view.turns.len(), 2);
+        assert!(
+            sessions
+                .start("project", &owner.id, legacy)
+                .unwrap()
+                .1
+                .is_none()
+        );
     }
     #[test]
     fn ewa_followup_uses_only_completed_history_from_its_own_session() {

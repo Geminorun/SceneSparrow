@@ -4032,6 +4032,12 @@
         },
         "captureRequest": {
           "type": "boolean"
+        },
+        "engineId": {
+          "type": "string"
+        },
+        "modelId": {
+          "type": "string"
         }
       }
     },
@@ -4131,6 +4137,12 @@
         },
         "createdAt": {
           "type": "integer"
+        },
+        "engineId": {
+          "type": "string"
+        },
+        "modelId": {
+          "type": "string"
         }
       }
     },
@@ -4447,6 +4459,12 @@
         },
         "createdAt": {
           "type": "integer"
+        },
+        "engineId": {
+          "type": "string"
+        },
+        "modelId": {
+          "type": "string"
         }
       }
     },
@@ -4880,6 +4898,12 @@
               "type": "null"
             }
           ]
+        },
+        "engineId": {
+          "type": "string"
+        },
+        "modelId": {
+          "type": "string"
         }
       }
     }

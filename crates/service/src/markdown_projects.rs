@@ -240,7 +240,9 @@ async fn writing(
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
             let conversation = body.conversation_id.clone();
-            let generation = contracts::AgentGeneration {
+            let mut generation = contracts::AgentGeneration {
+                engine_id: None,
+                model_id: None,
                 created_at: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_err(|_| AiError("AGENT_STATE_UNAVAILABLE"))?
@@ -296,7 +298,7 @@ async fn writing(
                     markdown_writing::input(&body, &protected.into_iter().collect::<Vec<_>>())?;
                 let context =
                     serde_json::to_string(&(&id, &body)).map_err(|_| AiError("INVALID_REQUEST"))?;
-                let text = state.ai.actions.text(
+                let output = state.ai.actions.text(
                     state.ai.settings()?,
                     scenesparrow_infrastructure::ai::actions::TextAction {
                         action_id: &body.action_id,
@@ -306,6 +308,9 @@ async fn writing(
                         input: &input,
                     },
                 )?;
+                generation.engine_id = Some(output.engine_id);
+                generation.model_id = Some(output.model_id);
+                let text = output.text;
                 markdown_writing::validate_output(&text)?;
                 Ok(MarkdownWritingResult {
                     action_id: body.action_id.clone(),
@@ -469,6 +474,7 @@ async fn scoped(
                     input: &input,
                 },
             )?;
+            let text = text.text;
             scenesparrow_application::markdown_writing::validate_output(&text)?;
             Ok(contracts::MarkdownScopedResult {
                 action_id: body.action_id,
