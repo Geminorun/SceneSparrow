@@ -266,9 +266,20 @@ test("MAW-AC02: structural visual edits do not merge paragraphs across original 
 }) => {
   await page.goto("/");
   await importFile(page, Buffer.from("# Title\nbody\n"));
-  await editor(page).locator("h1").click();
-  await editor(page).press("End");
+  await editor(page)
+    .locator("h1")
+    .evaluate((heading) => {
+      heading.closest<HTMLElement>("[contenteditable]")!.focus();
+      const range = document.createRange();
+      range.selectNodeContents(heading);
+      range.collapse(false);
+      const selection = window.getSelection()!;
+      selection.removeAllRanges();
+      selection.addRange(range);
+      document.dispatchEvent(new Event("selectionchange"));
+    });
   await editor(page).press("Enter");
+  await expect(editor(page).locator("p")).toHaveCount(2);
   await editor(page).pressSequentially("Inserted paragraph");
   await save(page);
   await page.reload();
