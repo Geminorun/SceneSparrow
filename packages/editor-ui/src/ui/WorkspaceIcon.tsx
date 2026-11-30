@@ -6,6 +6,7 @@ const paths = {
   copy: "M8 8h12v12H8zM16 4H4v12",
   panelLeft: "M4 4h16v16H4zM9 4v16",
   panelRight: "M4 4h16v16H4zM15 4v16",
+  retry: "M3 11a9 9 0 1 1 2.6 7M3 5v6h6",
   close: "m6 6 12 12M6 18 18 6",
 } as const;
 

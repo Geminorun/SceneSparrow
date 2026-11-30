@@ -419,6 +419,17 @@ async function fixture(page: Page, batchPreview = false) {
     release: () => held?.(),
   };
 }
+async function chooseModel(page: Page, engineId: string, modelId: string) {
+  await page
+    .getByRole("button", { name: "Provider and model", exact: true })
+    .click();
+  const menu = page.getByRole("dialog", {
+    name: "Provider and model",
+    exact: true,
+  });
+  await menu.locator(`[role="tab"][data-engine-id="${engineId}"]`).click();
+  await menu.getByTitle(modelId, { exact: true }).click();
+}
 async function send(page: Page, instruction: string) {
   await composer(page).fill(instruction);
   await page.getByRole("button", { name: "Send", exact: true }).click();
@@ -531,9 +542,12 @@ test("AWR-AC04/12 unified generation, chronological results, compact history and
   await expect(
     page.locator(".writing-view-switch button[aria-pressed=true]"),
   ).toHaveText("Manuscript");
-  await expect(page.locator(".markdown-draft")).toContainText(
+  await expect(page.locator("#markdown-editor")).toContainText(
     "Generated draft 中文",
   );
+  await expect(
+    page.getByText("Saved to manuscript.md", { exact: true }),
+  ).toBeVisible();
   await send(page, "Explain the generated draft");
   await expect(
     page.getByText("Saved answer: Explain the generated draft", {
@@ -639,9 +653,7 @@ test("MAI-AC05–06 / AWR-AC06/12 ordinary send captures the document notes and 
   const pendingOwner = [...state.sessions.values()][0]!;
   const pendingProposal = pendingOwner.turns[0]!.proposal;
   await composer(page).fill("Keep this unsent draft");
-  await page
-    .getByRole("combobox", { name: "Provider and model", exact: true })
-    .selectOption(JSON.stringify(["deepseek", "deepseek-v4-pro"]));
+  await chooseModel(page, "deepseek", "deepseek-v4-pro");
   await expect(composer(page)).toHaveValue("Keep this unsent draft");
   await expect(page.locator(".agent-batch-summary")).toHaveText(
     "2 applicable · 1 unresolved",
@@ -901,7 +913,7 @@ test("AWR-AC09 cancelled and unavailable research remain retryable with the capt
   await page
     .locator(".agent-turn")
     .first()
-    .getByRole("button", { name: "Retry as a new turn", exact: true })
+    .getByRole("button", { name: "Retry", exact: true })
     .click();
   await expect
     .poll(() => [...state.sessions.values()][0]?.turns.length)
@@ -1133,20 +1145,18 @@ test("WWP-AC02 model switching keeps the conversation and freezes accepted turns
     },
   );
   await page.reload();
-  const choice = page.getByRole("combobox", {
+  const choice = page.getByRole("button", {
     name: "Provider and model",
     exact: true,
   });
-  await choice.selectOption(JSON.stringify(["deepseek", "deepseek-flash"]));
+  await chooseModel(page, "deepseek", "deepseek-flash");
   releaseRead();
   await expect(page.locator(".agent-instruction")).toHaveText("Legacy context");
-  await expect(choice).toHaveValue(
-    JSON.stringify(["deepseek", "deepseek-flash"]),
-  );
+  await expect(choice).toHaveAttribute("data-model-id", "deepseek-flash");
   await send(page, "Wait in the original project");
   await expect.poll(state.waiting).toBe(true);
   await composer(page).fill("Newer unsent draft 中文");
-  await choice.selectOption(JSON.stringify(["deepseek", "deepseek-v4-pro"]));
+  await chooseModel(page, "deepseek", "deepseek-v4-pro");
   await expect(composer(page)).toHaveValue("Newer unsent draft 中文");
   await expect(page.locator(".agent-turn")).toHaveCount(2);
   expect(state.sessions.size).toBe(1);
@@ -1169,9 +1179,7 @@ test("WWP-AC02 model switching keeps the conversation and freezes accepted turns
   expect(state.submitted[2]!.history).toContain("Saved answer: Legacy context");
   expect(owner.title).toBe("Legacy context");
   await page.reload();
-  await expect(choice).toHaveValue(
-    JSON.stringify(["deepseek", "deepseek-v4-pro"]),
-  );
+  await expect(choice).toHaveAttribute("data-model-id", "deepseek-v4-pro");
   await openHistory(page);
   await page
     .getByRole("button", { name: "Session details", exact: true })
@@ -1233,4 +1241,245 @@ test("WWP-AC06 Agent hover menus preserve the composer caret and explicit Histor
   await page.keyboard.press("Escape");
   await expect(add).toBeHidden();
   await expect(input).toHaveValue("Keep my unsent instruction 中文");
+});
+
+test("WWP-AC12–13 keyboard model chooser fits a narrow Markdown conversation and keeps the draft", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  await page.addInitScript(() =>
+    localStorage.setItem(
+      "scenesparrow.workspace-panes",
+      JSON.stringify({
+        right: { tab: "planning", collapsed: false, width: 320 },
+      }),
+    ),
+  );
+  await page.goto("/");
+  await send(
+    page,
+    "**The opening**\n\n- A quiet square\n- A passing tram\n\n`Keep the details concrete.`",
+  );
+  const reply = page.locator(".agent-reply");
+  await expect(reply.locator("strong")).toHaveText("The opening");
+  await expect(reply.locator("li")).toHaveCount(2);
+  const bubble = await page.locator(".agent-instruction").boundingBox();
+  const answer = await reply.boundingBox();
+  expect(bubble!.x).toBeGreaterThan(answer!.x);
+  await composer(page).fill("Keep this unsent paragraph 中文");
+  const trigger = page.getByRole("button", {
+    name: "Provider and model",
+    exact: true,
+  });
+  const menu = page.getByRole("dialog", {
+    name: "Provider and model",
+    exact: true,
+  });
+  await trigger.focus();
+  await trigger.press("ArrowDown");
+  await expect(
+    menu.getByRole("option", { name: "Fixture model", exact: true }),
+  ).toBeFocused();
+  await page.keyboard.press("ArrowLeft");
+  await expect(
+    menu.getByRole("tab", { name: "Codex", exact: true }),
+  ).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("ArrowRight");
+  await expect(
+    menu.getByRole("option", { name: "Flash", exact: true }),
+  ).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect(trigger).toBeFocused();
+  await expect(trigger).toHaveText("Pro");
+  await expect(composer(page)).toHaveValue("Keep this unsent paragraph 中文");
+  expect(state.sessions.size).toBe(1);
+  await trigger.press("ArrowUp");
+  await expect(
+    menu.getByRole("option", { name: "Pro", exact: true }),
+  ).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  await expect(trigger).toBeFocused();
+  await trigger.click();
+  await composer(page).click();
+  await expect(menu).toBeHidden();
+  await expect(composer(page)).toBeFocused();
+  await page
+    .locator(".agent-conversation")
+    .screenshot({ path: "/tmp/wwp-t05-conversation-320.png" });
+  await trigger.click();
+  const bounds = await menu.boundingBox();
+  const pane = await page
+    .getByRole("complementary", { name: "Assistant", exact: true })
+    .boundingBox();
+  expect(pane!.width).toBe(320);
+  expect(bounds!.x).toBeGreaterThanOrEqual(pane!.x);
+  expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(pane!.x + pane!.width);
+  expect(
+    await menu.evaluate((node) => node.scrollWidth <= node.clientWidth),
+  ).toBe(true);
+  await page.screenshot({ path: "/tmp/wwp-t05-conversation-model-320.png" });
+  await page
+    .locator(".agent-conversation")
+    .screenshot({ path: "/tmp/wwp-t05-conversation-320-detail.png" });
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect.poll(() => state.submitted.length).toBe(2);
+  expect(state.submitted[1]!.modelId).toBe("deepseek-v4-pro");
+  expect(state.submitted[1]!.session).toBe(state.submitted[0]!.session);
+});
+
+for (const reopen of [false, true]) {
+  test(`WWP-AC13 ${reopen ? "restored" : "captured"} retry keeps its document and the unsent composer`, async ({
+    page,
+  }) => {
+    const state = await fixture(page);
+    await page.goto("/");
+    const editor = page.locator("#markdown-editor");
+    await editor.fill("Original manuscript for retry.");
+    await editor.press("Control+s");
+    await expect(page.getByTestId("save-status")).toHaveText("Saved");
+    await send(page, "Wait in the original project");
+    await expect.poll(state.waiting).toBe(true);
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    state.release();
+    const original = [...state.sessions.values()][0]!.turns[0]!;
+    if (reopen) await page.reload();
+    await page
+      .locator(".writing-view-switch")
+      .getByRole("button", { name: "Outline", exact: true })
+      .click();
+    await composer(page).fill("A new unsent outline request");
+    await page
+      .locator(".agent-turn")
+      .first()
+      .getByRole("button", { name: "Retry", exact: true })
+      .click();
+    await expect.poll(() => state.submitted.length).toBe(2);
+    const retried = [...state.sessions.values()][0]!.turns[1]!;
+    expect(retried.instruction).toBe(original.instruction);
+    expect(retried.attachment).toEqual(original.attachment);
+    expect(retried.context.kind).toBe("manuscript");
+    await expect(composer(page)).toHaveValue("A new unsent outline request");
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    state.release();
+    await page
+      .locator(".writing-view-switch")
+      .getByRole("button", { name: "Manuscript", exact: true })
+      .click();
+    await editor.fill("A newer manuscript must not replace retry context.");
+    await editor.press("Control+s");
+    await expect(page.getByTestId("save-status")).toHaveText("Saved");
+    await page
+      .locator(".agent-turn")
+      .first()
+      .getByRole("button", { name: "Retry", exact: true })
+      .click();
+    await expect(page.locator(".agent-turn").last()).toHaveAttribute(
+      "data-agent-status",
+      "failed",
+    );
+    expect(state.submitted.length).toBe(2);
+    await expect(composer(page)).toHaveValue("A new unsent outline request");
+  });
+}
+
+test("WWP-AC13 generation retry keeps the newer composer and its recorded brief", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  await page.goto("/");
+  await send(page, "Start a conversation");
+  await expect(page.locator(".agent-turn")).toHaveAttribute(
+    "data-agent-status",
+    "completed",
+  );
+  const owner = [...state.sessions.values()][0]!;
+  owner.generations.push({
+    id: randomUUID(),
+    engineId: "direct-api",
+    modelId: "actual-generation-model",
+    kind: "outline",
+    instruction: "Original generation brief",
+    status: "failed",
+    text: "",
+    errorCode: "AI_PROVIDER_ERROR",
+    revision: "",
+    outlineRevision: null,
+    createdAt: Date.now(),
+  });
+  await page.reload();
+  await expect(page.locator('[data-generation-status="failed"]')).toContainText(
+    "actual-generation-model",
+  );
+  await composer(page).fill("Keep my newer unsent brief");
+  await page
+    .locator('[data-generation-status="failed"]')
+    .getByRole("button", { name: "Retry", exact: true })
+    .click();
+  await expect.poll(() => owner.generations.length).toBe(2);
+  await expect(
+    page.locator('[data-generation-status="completed"]'),
+  ).toContainText("actual-generation-model");
+  expect(owner.generations[1]!.instruction).toBe("Original generation brief");
+  await expect(composer(page)).toHaveValue("Keep my newer unsent brief");
+});
+
+test.describe("WWP-AC12 touch and unavailable models", () => {
+  test.use({ hasTouch: true });
+  test("tap selection preserves the draft and unavailable engines cannot send", async ({
+    page,
+  }) => {
+    await fixture(page);
+    await page.route("**/api/v1/agent/catalog", (route) =>
+      route.fulfill({
+        json: [
+          {
+            id: "codex",
+            label: "Codex",
+            available: true,
+            models: [{ id: "fixture-model", label: "Fixture model" }],
+          },
+          {
+            id: "deepseek",
+            label: "DeepSeek",
+            available: false,
+            models: [{ id: "deepseek-flash", label: "Flash" }],
+          },
+          { id: "claude", label: "Claude", available: false, models: [] },
+        ],
+      }),
+    );
+    await page.goto("/");
+    await composer(page).fill("A draft while the provider is unavailable");
+    const trigger = page.getByRole("button", {
+      name: "Provider and model",
+      exact: true,
+    });
+    const menu = page.getByRole("dialog", {
+      name: "Provider and model",
+      exact: true,
+    });
+    await trigger.tap();
+    await menu.getByRole("tab", { name: "Claude", exact: true }).tap();
+    await expect(menu.getByRole("status")).toHaveText("No models available");
+    await expect(menu.getByRole("option")).toHaveCount(0);
+    await menu.getByRole("tab", { name: "DeepSeek", exact: true }).tap();
+    await expect(menu.getByText("Unavailable", { exact: true })).toBeVisible();
+    await menu.getByRole("option", { name: "Flash", exact: true }).tap();
+    await expect(menu).toBeHidden();
+    await expect(trigger).toHaveText("Flash");
+    await expect(composer(page)).toHaveValue(
+      "A draft while the provider is unavailable",
+    );
+    await expect(
+      page.getByRole("button", { name: "Send", exact: true }),
+    ).toBeDisabled();
+    await trigger.tap();
+    await composer(page).tap();
+    await expect(menu).toBeHidden();
+  });
 });

@@ -546,7 +546,14 @@ test("@web-smoke WWP-AC10: generated drafts save directly and reopen with both f
   const result = page.locator(".agent-turn").last();
   await expect(result).not.toContainText("Saved to manuscript.md");
   await result.getByText("Generated result", { exact: true }).click();
-  await expect(result.locator("pre")).toHaveText("# Draft\n\nGenerated 中文.");
+  await expect(
+    result
+      .locator(".markdown-preview")
+      .getByRole("heading", { name: "Draft", exact: true }),
+  ).toBeVisible();
+  await expect(result.locator(".markdown-preview p")).toHaveText(
+    "Generated 中文.",
+  );
   await result
     .getByRole("button", { name: "Draft preview", exact: true })
     .click();
@@ -1315,9 +1322,12 @@ test("MOR-AC03: regeneration confirms replacement and retains a result if the ou
     exact: true,
   });
   await retained.click();
-  await expect(page.locator(".agent-turn pre")).toHaveText(
-    "# Proposed earlier outline",
-  );
+  await expect(
+    page.locator(".agent-turn").getByRole("heading", {
+      name: "Proposed earlier outline",
+      exact: true,
+    }),
+  ).toBeVisible();
   expect((await outlineFile(page)).text).toBe("Keep this accepted outline");
   await expect(outlineEditor(page)).toHaveText("Newer local outline");
 });
@@ -3026,7 +3036,9 @@ test("WWP-AC10: a live manuscript lock rejects automatic replacement and retains
   const card = page.locator(".agent-turn").last();
   await expect(card).not.toContainText("Saved to manuscript.md");
   await card.getByText("Generated result", { exact: true }).click();
-  await expect(card.locator("pre")).toContainText("Generated replacement");
+  await expect(card.locator(".markdown-preview")).toContainText(
+    "Generated replacement",
+  );
 });
 
 test("WWP-AC11: footer stays at the right bottom of short and scrolling manuscripts without moving input", async ({

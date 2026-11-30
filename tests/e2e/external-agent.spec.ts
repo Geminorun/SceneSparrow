@@ -44,6 +44,17 @@ async function selectFirst(page: Page) {
 async function agent(page: Page) {
   await page.getByRole("tab", { name: "Agent", exact: true }).click();
 }
+async function chooseModel(page: Page, engineId: string, modelId: string) {
+  await page
+    .getByRole("button", { name: "Provider and model", exact: true })
+    .click();
+  const menu = page.getByRole("dialog", {
+    name: "Provider and model",
+    exact: true,
+  });
+  await menu.locator(`[role="tab"][data-engine-id="${engineId}"]`).click();
+  await menu.getByTitle(modelId, { exact: true }).click();
+}
 async function send(page: Page, text: string) {
   await composer(page).fill(text);
   await page.getByRole("button", { name: "Send", exact: true }).click();
@@ -240,7 +251,7 @@ test("EWA-AC03 stopped streams ignore late proposals; caret questions and explic
     page.getByText("Authoritative final reply", { exact: true }),
   ).toHaveCount(0);
   await hold(page, "hold", false);
-  await page.getByRole("button", { name: "Retry as a new turn" }).click();
+  await page.getByRole("button", { name: "Retry" }).click();
   await expect(
     page.getByText("Authoritative final reply", { exact: true }),
   ).toBeVisible();
@@ -263,19 +274,15 @@ test("WWP-AC02 global defaults and model changes preserve the current session", 
   await settings.getByRole("button", { name: "Close", exact: true }).click();
   await page.getByRole("button", { name: "New conversation" }).click();
   await expect(
-    page.getByRole("combobox", { name: "Provider and model" }),
-  ).toHaveValue(JSON.stringify(["claude", "sonnet"]));
+    page.getByRole("button", { name: "Provider and model" }),
+  ).toHaveAttribute("data-model-id", "sonnet");
   await send(page, "Question");
   await expect(
     page.getByText("Authoritative final reply", { exact: true }),
   ).toBeVisible();
-  await page
-    .getByRole("combobox", { name: "Provider and model" })
-    .selectOption(JSON.stringify(["codex", "openai.gpt-5.4"]));
+  await chooseModel(page, "codex", "openai.gpt-5.4");
   await expect(page.locator(".agent-turn")).toHaveCount(1);
-  await page
-    .getByRole("combobox", { name: "Provider and model" })
-    .selectOption(JSON.stringify(["codex", "openai.gpt-5.4-mini"]));
+  await chooseModel(page, "codex", "openai.gpt-5.4-mini");
   await send(page, "New model question");
   await expect(
     page.getByText("Authoritative final reply", { exact: true }),
@@ -922,16 +929,16 @@ test("MAI-AC05: compact composer retains drafts across grouped model/provider ch
   await expect(
     page.getByText("Authoritative final reply", { exact: true }),
   ).toBeVisible();
-  const chooser = page.getByRole("combobox", {
+  const chooser = page.getByRole("button", {
     name: "Provider and model",
     exact: true,
   });
   await composer(page).fill("未发送的草稿：让幕雀飞过清晨的广场。");
-  await chooser.selectOption(JSON.stringify(["codex", "openai.gpt-5.4-mini"]));
+  await chooseModel(page, "codex", "openai.gpt-5.4-mini");
   await expect(composer(page)).toHaveValue(
     "未发送的草稿：让幕雀飞过清晨的广场。",
   );
-  await chooser.selectOption(JSON.stringify(["claude", "sonnet"]));
+  await chooseModel(page, "claude", "sonnet");
   await expect(composer(page)).toHaveValue(
     "未发送的草稿：让幕雀飞过清晨的广场。",
   );
@@ -948,9 +955,7 @@ test("MAI-AC05: compact composer retains drafts across grouped model/provider ch
   await expect(composer(page)).toHaveValue(
     "未发送的草稿：让幕雀飞过清晨的广场。",
   );
-  await expect(chooser).toHaveValue(
-    JSON.stringify(["codex", "openai.gpt-5.4"]),
-  );
+  await expect(chooser).toHaveAttribute("data-model-id", "openai.gpt-5.4");
   for (const width of [1280, 960]) {
     await page.setViewportSize({ width, height: 720 });
     if (width === 960)
@@ -963,9 +968,7 @@ test("MAI-AC05: compact composer retains drafts across grouped model/provider ch
     expect((await sendButton.boundingBox())!.width).toBeGreaterThanOrEqual(54);
     await expect(chooser).toBeInViewport();
   }
-  await chooser.selectOption(
-    JSON.stringify(["direct-api", "global-text-default"]),
-  );
+  await chooseModel(page, "direct-api", "global-text-default");
   await expect(
     page.getByRole("button", { name: "Send", exact: true }),
   ).toBeDisabled();
@@ -973,7 +976,7 @@ test("MAI-AC05: compact composer retains drafts across grouped model/provider ch
   await expect(
     page.getByRole("button", { name: "Generate Outline", exact: true }),
   ).toBeEnabled();
-  await chooser.selectOption(JSON.stringify(["codex", "openai.gpt-5.4"]));
+  await chooseModel(page, "codex", "openai.gpt-5.4");
   await hold(page, "hold");
   await page.getByRole("button", { name: "Send", exact: true }).click();
   const stop = page.getByRole("button", { name: "Stop", exact: true });
