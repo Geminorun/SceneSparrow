@@ -32,7 +32,7 @@ test("writes Unicode, formatting, headings and nested lists and reopens without 
   await expect(input).toBeEmpty();
   await expect(input).toBeVisible();
   await projectHistory(page, "Redo");
-  await expect(input).toBeVisible();
+  await expect(input).toHaveText("First manual input");
   await input.press("ControlOrMeta+a");
   await input.pressSequentially("## **中文 English 🐦**");
   await input.press("End");

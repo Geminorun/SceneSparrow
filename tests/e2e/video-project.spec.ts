@@ -21,7 +21,15 @@ test("video project exports the official skill and plays a supervised render @we
   await expect((await download).suggestedFilename()).toBe(
     "scenesparrow-video.zip",
   );
+  const render = page.waitForResponse(
+    (response) =>
+      response.url().endsWith("/video/render") &&
+      response.request().method() === "POST",
+    { timeout: 120000 },
+  );
   await dialog.getByRole("button", { name: "Render preview" }).click();
+  const response = await render;
+  expect(response.status(), await response.text()).toBe(200);
   const video = dialog.getByLabel("Rendered video preview");
   await expect(video).toBeVisible({ timeout: 90000 });
   await video.evaluate(async (element) => {

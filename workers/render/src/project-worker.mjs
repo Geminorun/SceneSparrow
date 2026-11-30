@@ -39,6 +39,8 @@ try {
     const serveUrl = await bundle({
       entryPoint: join(template, "src/index.ts"),
       enableCaching: false,
+      // Source maps are unused in the private render bundle and increase peak memory.
+      webpackOverride: (config) => ({ ...config, devtool: false }),
       publicDir: join(template, "public"),
       onProgress() {},
       logLevel: "error",

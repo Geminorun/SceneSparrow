@@ -55,7 +55,7 @@ try {
     { mode: 0o600 },
   );
   compose("up", "-d", "--pull", "never", "--wait", "--wait-timeout", "120");
-  const call = (path, body, method = body ? "POST" : "GET") =>
+  const call = (path, body, method = body ? "POST" : "GET", timeout = 15000) =>
     new Promise((resolve, reject) => {
       const bytes = body ? Buffer.from(JSON.stringify(body)) : undefined;
       const req = request(
@@ -93,7 +93,7 @@ try {
           });
         },
       );
-      req.setTimeout(15000, () =>
+      req.setTimeout(timeout, () =>
         req.destroy(Error("Paired smoke request timeout")),
       );
       req.on("error", reject);
@@ -143,6 +143,16 @@ try {
   const created = await call("/api/v1/markdown-projects", {
     text: "Initial writing",
   });
+  const videoPath = `/api/v1/markdown-projects/${created.projectId}/video`;
+  const video = await call(videoPath, undefined, "POST");
+  assert.equal(video.skill.name, "remotion-best-practices");
+  const rendered = await call(
+    `${videoPath}/render`,
+    { revision: video.revision },
+    "POST",
+    135000,
+  );
+  assert.equal(rendered.renderRevision, video.revision);
   compose("stop", "deepseek");
   assert.equal(
     (await call("/api/v1/agent/catalog")).find((e) => e.id === "deepseek")
@@ -177,7 +187,7 @@ try {
     saved.text,
   );
   console.log(
-    "Paired release smoke passed: missing key, independent saving, runner/Web restart, disposable volumes.",
+    "Paired release smoke passed: missing key, video rendering, independent saving, runner/Web restart, disposable volumes.",
   );
 } finally {
   try {
