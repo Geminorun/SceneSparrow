@@ -2,6 +2,7 @@ export type SaveMode = "after_delay" | "on_window_change" | "off";
 export type SaveDelay = 5 | 10 | 30;
 export type ApplicationPreferences = {
   version: 1;
+  agentRequestCapture?: boolean;
   agentDefault?: { engineId: string; modelId: string };
   saveMode: SaveMode;
   saveDelaySeconds: SaveDelay;
@@ -17,6 +18,7 @@ function validate(value: unknown): ApplicationPreferences {
   if (!p || p.version !== 1) return { ...defaultPreferences };
   return {
     version: 1,
+    ...(p.agentRequestCapture === true ? { agentRequestCapture: true } : {}),
     ...(typeof p.agentDefault?.engineId === "string" &&
     typeof p.agentDefault.modelId === "string" &&
     p.agentDefault.engineId.length <= 128 &&
@@ -80,7 +82,7 @@ export class ApplicationPreferencesStore {
     patch: Partial<
       Pick<
         ApplicationPreferences,
-        "saveMode" | "saveDelaySeconds" | "agentDefault"
+        "saveMode" | "saveDelaySeconds" | "agentDefault" | "agentRequestCapture"
       >
     >,
   ) {

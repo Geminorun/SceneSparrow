@@ -99,3 +99,30 @@ test("Agent defaults persist with the existing application preferences and rejec
   preferences.update({ agentDefault: { engineId: 1, modelId: "invalid" } });
   assert.equal(preferences.getSnapshot().agentDefault, undefined);
 });
+
+test("request capture requires an explicit true preference and persists only the opt-in", () => {
+  const disk = storage(null),
+    preferences = new ApplicationPreferencesStore(() => disk);
+  assert.notEqual(preferences.getSnapshot().agentRequestCapture, true);
+  preferences.update({ agentRequestCapture: true });
+  assert.equal(
+    new ApplicationPreferencesStore(() => disk).getSnapshot()
+      .agentRequestCapture,
+    true,
+  );
+  preferences.update({ agentRequestCapture: false });
+  assert.notEqual(
+    new ApplicationPreferencesStore(() => disk).getSnapshot()
+      .agentRequestCapture,
+    true,
+  );
+  disk.setItem(
+    preferencesKey,
+    JSON.stringify({ version: 1, agentRequestCapture: "true" }),
+  );
+  assert.notEqual(
+    new ApplicationPreferencesStore(() => disk).getSnapshot()
+      .agentRequestCapture,
+    true,
+  );
+});

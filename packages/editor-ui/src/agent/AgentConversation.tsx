@@ -27,6 +27,7 @@ import { errorMessage } from "../feedback/notifications";
 import type { CompositionActions } from "../project-session/composition-actions";
 import { ExchangeComparison } from "../markdown/ExchangeComparison";
 import { agentAttachment, proposalText, type AgentCapture } from "./context";
+import { AgentSessionDetails } from "./AgentSessionDetails";
 import { conversationDefaults, type AgentCatalog } from "./catalog";
 
 type Turn = {
@@ -92,11 +93,14 @@ export function AgentConversation({
   openGeneration: (generation: AgentGeneration) => Promise<void>;
   review?: ReactNode;
 }) {
-  const savedDefaults = useSyncExternalStore(
+  const preferences = useSyncExternalStore(
     applicationPreferences.subscribe,
     applicationPreferences.getSnapshot,
-  ).agentDefault;
-  const defaults = conversationDefaults(savedDefaults, catalog.defaultChoice);
+  );
+  const defaults = conversationDefaults(
+    preferences.agentDefault,
+    catalog.defaultChoice,
+  );
   const [explicitChoice, setChoice] = useState<{
     engineId: string;
     modelId: string;
@@ -112,6 +116,7 @@ export function AgentConversation({
     [generations, setGenerations] = useState<AgentGeneration[]>([]);
   const [text, setText] = useState(""),
     [busy, setBusy] = useState(false);
+  const [detailsSession, setDetailsSession] = useState<string | null>(null);
   const [history, setHistory] = useState<AgentConversationSummary[]>([]),
     [historyOpen, setHistoryOpen] = useState(false);
   const [search, setSearch] = useState(""),
@@ -152,7 +157,8 @@ export function AgentConversation({
   const sendIntent = useRef<{ key: string; dispatched: boolean } | null>(null);
   const transcript = useRef<HTMLDivElement>(null),
     follow = useRef(true),
-    historyMenu = useRef<HTMLDivElement>(null);
+    historyMenu = useRef<HTMLDivElement>(null),
+    historyTrigger = useRef<HTMLButtonElement>(null);
   const notice = useNoticeOwner(),
     openSettings = useOpenSettings();
   const redraw = () => {
@@ -165,6 +171,7 @@ export function AgentConversation({
   };
   function detach() {
     setReviewTurn(null);
+    setDetailsSession(null);
     generation.current++;
     if (sendIntent.current) composition.cancel(sendIntent.current.key);
     sendIntent.current = null;
@@ -441,6 +448,10 @@ export function AgentConversation({
             requestId: crypto.randomUUID(),
             instruction,
             attachment,
+            ...(client.requestDetails &&
+            applicationPreferences.getSnapshot().agentRequestCapture
+              ? { captureRequest: true }
+              : {}),
           });
           if (!valid()) return;
           turn.id = accepted.id;
@@ -656,10 +667,25 @@ export function AgentConversation({
   ].sort((a, b) => a.createdAt - b.createdAt);
   return (
     <div className="agent-conversation">
+      {detailsSession && client?.requestDetails && (
+        <AgentSessionDetails
+          client={client}
+          projectId={projectId}
+          sessionId={detailsSession}
+          t={t}
+          active={active}
+          close={() => setDetailsSession(null)}
+          returnFocus={() => {
+            if (historyTrigger.current?.isConnected)
+              historyTrigger.current.focus();
+          }}
+        />
+      )}
       <header className="agent-heading">
         <strong title={title}>{title || t.agentConversation}</strong>
         <div ref={historyMenu} className="agent-history-anchor">
           <button
+            ref={historyTrigger}
             className="quiet-button"
             aria-expanded={historyOpen}
             onClick={() => {
@@ -679,6 +705,32 @@ export function AgentConversation({
                 }
               }}
             >
+              {client?.requestDetails && (
+                <>
+                  <button
+                    disabled={!session.current}
+                    onClick={() => {
+                      setDetailsSession(session.current?.id ?? null);
+                      setHistoryOpen(false);
+                    }}
+                  >
+                    {t.agentSessionDetails}
+                  </button>
+                  <label className="agent-capture-setting">
+                    <input
+                      type="checkbox"
+                      checked={preferences.agentRequestCapture === true}
+                      onChange={(event) =>
+                        applicationPreferences.update({
+                          agentRequestCapture: event.target.checked,
+                        })
+                      }
+                    />
+                    {t.agentCaptureRequests}
+                  </label>
+                  <p className="muted">{t.agentCaptureExplanation}</p>
+                </>
+              )}
               <input
                 autoFocus
                 aria-label={t.agentHistorySearch}

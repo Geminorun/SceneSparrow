@@ -176,7 +176,9 @@ export function WorkspacePane({
         onKeyDown={(event) => {
           if (
             event.key === "Escape" &&
-            !(event.target as Element).closest("[role=dialog]")
+            !(event.target as Element).closest(
+              "dialog,[role=dialog],[aria-modal=true]",
+            )
           ) {
             event.preventDefault();
             event.stopPropagation();

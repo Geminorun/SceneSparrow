@@ -3258,3 +3258,41 @@ body > .notifications {
     padding-inline: 16px;
   }
 }
+
+.agent-capture-setting {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.agent-details-dialog {
+  width: min(720px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  color: var(--ink);
+  background: var(--paper);
+}
+.agent-details-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.agent-details-dialog::backdrop {
+  background: rgb(30 28 24 / 35%);
+}
+.agent-details-dialog pre {
+  min-height: 120px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+  line-height: 1.5;
+  user-select: text;
+}
+.agent-details-dialog header {
+  justify-content: space-between;
+}
+.agent-details-dialog select {
+  width: 100%;
+}

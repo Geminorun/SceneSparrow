@@ -6,6 +6,9 @@ is the acceptance surface. The shared visual editor serves both `manuscript.md`
 and `outline.md`. Use the existing Markdown writer, lock anchors, comments,
 conversation history, and guarded proposal application.
 
+See the [validation report](../validation/markdown-agent-interaction.md) for
+stage review and test results.
+
 | Task    | Scope                                                        | Acceptance  |
 | ------- | ------------------------------------------------------------ | ----------- |
 | MAI-T01 | Shared block actions, selection toolbar, Agent keyboard send | MAI-AC01–04 |

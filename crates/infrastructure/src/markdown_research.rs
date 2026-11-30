@@ -332,6 +332,7 @@ mod tests {
                 &project.project_id,
                 &owner.id,
                 AgentSendTurn {
+                    capture_request: None,
                     request_id: "ask".into(),
                     instruction: question.into(),
                     attachment: AgentAttachment {

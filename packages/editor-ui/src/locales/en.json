@@ -852,5 +852,14 @@
   "agentChangeNavigation": "Change navigation",
   "agentChangePosition": "Change {current} of {total}",
   "agentJumpOriginal": "Jump to original",
-  "agentWholeProposal": "Apply all changes together."
+  "agentWholeProposal": "Apply all changes together.",
+  "agentSessionDetails": "Session details",
+  "agentCaptureRequests": "Capture requests for new messages",
+  "agentCaptureExplanation": "Saves application prompt text and instructions for subsequent Codex or DeepSeek messages in this project. May include document text. Keeps up to 16 recent requests within 4 MiB.",
+  "agentSessionJson": "Session JSON",
+  "agentDetailsContent": "Details content",
+  "agentRequestUnavailable": "No captured request is available for this turn.",
+  "agentCopyJson": "Copy JSON",
+  "agentDownloadJson": "Download JSON",
+  "agentJsonCopied": "JSON copied."
 }

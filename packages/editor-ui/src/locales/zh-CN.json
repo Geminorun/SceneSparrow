@@ -852,5 +852,14 @@
   "agentChangeNavigation": "切换修改",
   "agentChangePosition": "第 {current} 处，共 {total} 处",
   "agentJumpOriginal": "定位原文",
-  "agentWholeProposal": "全部修改将一起应用。"
+  "agentWholeProposal": "全部修改将一起应用。",
+  "agentSessionDetails": "会话详情",
+  "agentCaptureRequests": "记录后续消息的发送内容",
+  "agentCaptureExplanation": "为后续 Codex 或 DeepSeek 消息在项目中保存应用提示词和指令，可能包含文档正文。最多保留最近 16 条，合计不超过 4 MiB。",
+  "agentSessionJson": "会话 JSON",
+  "agentDetailsContent": "详情内容",
+  "agentRequestUnavailable": "此轮没有可用的发送记录。",
+  "agentCopyJson": "复制 JSON",
+  "agentDownloadJson": "下载 JSON",
+  "agentJsonCopied": "已复制 JSON。"
 }

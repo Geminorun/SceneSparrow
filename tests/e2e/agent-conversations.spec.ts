@@ -11,6 +11,10 @@ const composer = (page: Page) =>
 async function fixture(page: Page, batchPreview = false) {
   const sessions = new Map<string, AgentSession>();
   const current = new Map<string, string | null>();
+  const requests = new Map<
+    string,
+    { engineId: string; modelId: string; instructions: string; text: string }
+  >();
   const submitted: {
     session: string;
     instruction: string;
@@ -44,7 +48,7 @@ async function fixture(page: Page, batchPreview = false) {
     async (route) => {
       const path = new URL(route.request().url()).pathname;
       const match = path.match(
-        /markdown-projects\/([^/]+)\/agent\/sessions(?:\/([^/]+))?(?:\/turns(?:\/([^/]+)(?:\/(events|cancel|apply))?)?)?$/,
+        /markdown-projects\/([^/]+)\/agent\/sessions(?:\/([^/]+))?(?:\/turns(?:\/([^/]+)(?:\/(events|cancel|apply|request))?)?)?$/,
       )!;
       const [, projectId, id, turnId, action] = match;
       const body = route.request().postDataJSON();
@@ -169,6 +173,16 @@ async function fixture(page: Page, batchPreview = false) {
             .filter((t) => t.status === "completed")
             .map((t) => t.reply),
         });
+        if (body.captureRequest === true)
+          requests.set(turn.id, {
+            engineId: session.engineId,
+            modelId: session.modelId,
+            instructions: "Synthetic application instructions 中文",
+            text: JSON.stringify({
+              instruction: turn.instruction,
+              text: "Captured original document 中文",
+            }),
+          });
         session.turns.push(turn);
         session.title ||= turn.instruction.slice(0, 60);
         session.updatedAt = Date.now();
@@ -176,6 +190,16 @@ async function fixture(page: Page, batchPreview = false) {
         return route.fulfill({ json: turn });
       }
       const turn = session.turns.find((t) => t.id === turnId)!;
+      if (action === "request")
+        return route.fulfill({
+          json: {
+            projectId,
+            sessionId: id,
+            turnId,
+            status: turn.status,
+            request: requests.get(turn.id) ?? null,
+          },
+        });
       if (action === "apply") {
         const docPath = `/api/v1/markdown-projects/${projectId}/documents/${turn.context.kind}`;
         const doc = await (await page.request.get(docPath)).json();
@@ -596,7 +620,9 @@ test("MAI-AC05–06 / AWR-AC06/12 ordinary send captures the document notes and 
       review.getByRole("button", { name: "Next", exact: true }),
     ).toBeDisabled();
     await review.getByRole("button", { name: "Previous", exact: true }).click();
-    await review.getByRole("button", { name: "Close", exact: true }).click();
+    if (width === 960) await page.keyboard.press("Escape");
+    else
+      await review.getByRole("button", { name: "Close", exact: true }).click();
     await expect(review).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Review changes", exact: true }),
@@ -833,4 +859,83 @@ test("MAI-AC04: keyboard send shares guarded flow and preserves IME, newline and
     page.getByRole("button", { name: "Send", exact: true }),
   ).toBeDisabled();
   expect(state.submitted).toHaveLength(2);
+});
+
+test("MAI-AC07–08 Web details show saved session and opt-in requests with copy and download", async ({
+  page,
+  context,
+}) => {
+  const state = await fixture(page);
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto("/");
+  await send(page, "Older message without capture");
+  await expect(
+    page.getByText("Saved answer: Older message without capture", {
+      exact: true,
+    }),
+  ).toBeVisible();
+  await openHistory(page);
+  const capture = page.getByRole("checkbox", {
+    name: "Capture requests for new messages",
+  });
+  await expect(capture).not.toBeChecked();
+  await capture.check();
+  await page.getByRole("button", { name: "History", exact: true }).click();
+  await send(page, "New captured message 中文");
+  await expect(
+    page.getByText("Saved answer: New captured message 中文", { exact: true }),
+  ).toBeVisible();
+  const owner = [...state.sessions.values()][0]!;
+  await page.reload();
+  await openHistory(page);
+  await page
+    .getByRole("button", { name: "Session details", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog", { name: "Session details" });
+  const json = dialog.getByLabel("Session JSON", { exact: true });
+  await expect(json).toContainText(owner.id);
+  expect(JSON.parse((await json.textContent()) || "null")).toEqual(owner);
+  await dialog.getByRole("button", { name: "Copy JSON", exact: true }).click();
+  await expect(dialog.getByRole("status")).toHaveText("JSON copied.");
+  expect(
+    JSON.parse(await page.evaluate(() => navigator.clipboard.readText())),
+  ).toEqual(owner);
+  const downloaded = page.waitForEvent("download");
+  await dialog
+    .getByRole("button", { name: "Download JSON", exact: true })
+    .click();
+  const file = await downloaded;
+  expect(file.suggestedFilename()).toBe(`agent-${owner.id}.json`);
+  const { readFile } = await import("node:fs/promises");
+  expect(JSON.parse(await readFile((await file.path())!, "utf8"))).toEqual(
+    owner,
+  );
+  await dialog.getByLabel("Details content").selectOption(owner.turns[0]!.id);
+  await expect(
+    dialog.getByText("JSON copied.", { exact: true }),
+  ).not.toBeVisible();
+  await expect(
+    dialog.getByText("No captured request is available for this turn."),
+  ).toBeVisible();
+  await dialog.getByLabel("Details content").selectOption(owner.turns[1]!.id);
+  await expect(json).toContainText("Synthetic application instructions 中文");
+  await expect(json).toContainText("Captured original document 中文");
+  expect(JSON.parse((await json.textContent()) || "null").request.modelId).toBe(
+    "fixture-model",
+  );
+  await dialog.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(dialog).not.toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "History", exact: true }),
+  ).toBeFocused();
+  await openHistory(page);
+  await page
+    .getByRole("button", { name: "Session details", exact: true })
+    .click();
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).not.toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "History", exact: true }),
+  ).toBeFocused();
 });

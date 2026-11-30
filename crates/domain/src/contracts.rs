@@ -2244,6 +2244,13 @@ pub struct AgentSendTurn {
     pub instruction: String,
     #[serde(rename = "attachment")]
     pub attachment: AgentAttachment,
+    #[serde(
+        rename = "captureRequest",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nonnull"
+    )]
+    pub capture_request: Option<bool>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2726,6 +2733,32 @@ pub struct VideoDecision {
 pub struct VideoRender {
     #[serde(rename = "revision")]
     pub revision: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentRequestPayload {
+    #[serde(rename = "engineId")]
+    pub engine_id: String,
+    #[serde(rename = "modelId")]
+    pub model_id: String,
+    #[serde(rename = "instructions")]
+    pub instructions: String,
+    #[serde(rename = "text")]
+    pub text: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentRequestDetails {
+    #[serde(rename = "projectId")]
+    pub project_id: String,
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    #[serde(rename = "turnId")]
+    pub turn_id: String,
+    #[serde(rename = "status")]
+    pub status: AgentTurnStatus,
+    #[serde(rename = "request", deserialize_with = "required_nullable")]
+    pub request: Option<AgentRequestPayload>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AiCategory {

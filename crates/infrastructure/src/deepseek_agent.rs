@@ -24,6 +24,7 @@ mod tests {
     };
     fn input(selected: bool) -> AgentInput {
         AgentInput {
+            capture_request: false,
             history: vec![AgentHistory {
                 instruction: "Earlier instruction".into(),
                 reply: "Earlier reply".into(),
@@ -57,6 +58,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("dsh.sock");
         let listener = UnixListener::bind(&socket).unwrap();
+        let captured_path = dir.path().join("captured.txt");
         let worker = thread::spawn(move || {
             for _ in 0..connections {
                 let (mut stream, _) = listener.accept().unwrap();
@@ -117,6 +119,12 @@ mod tests {
                         "session/prompt" => {
                             assert_eq!(p["sessionId"], "native-session");
                             let text = p["prompt"][0]["text"].as_str().unwrap();
+                            if mode.starts_with("capture") {
+                                std::fs::write(&captured_path, text).unwrap();
+                            }
+                            if mode == "capture-no-ack" {
+                                break;
+                            }
                             assert!(
                                 !text.contains("PRIVATE_PROJECT")
                                     && !text.contains("PRIVATE_REVISION")
@@ -216,6 +224,59 @@ mod tests {
         (dir, agent, worker)
     }
     #[test]
+    fn mai_ac08_deepseek_capture_precedes_a_missing_receipt() {
+        let (_dir, agent, worker) = fixture("capture-no-ack", 2, true);
+        agent.catalog().unwrap();
+        let mut input = input(false);
+        input.capture_request = true;
+        let mut capture = None;
+        assert!(
+            agent
+                .run(input, Arc::new(AtomicBool::new(false)), &mut |delta| {
+                    if let AgentDelta::Request(payload) = delta {
+                        capture = Some(payload);
+                    }
+                    Ok(())
+                })
+                .is_err()
+        );
+        worker.join().unwrap();
+        assert!(capture.is_some());
+    }
+    #[test]
+    fn mai_ac07_deepseek_capture_matches_the_native_written_combined_prompt() {
+        let (dir, agent, worker) = fixture("capture", 2, true);
+        agent.catalog().unwrap();
+        let mut capture = None;
+        let mut captured_input = input(false);
+        captured_input.capture_request = true;
+        agent
+            .run(
+                captured_input,
+                Arc::new(AtomicBool::new(false)),
+                &mut |delta| {
+                    if let AgentDelta::Request(payload) = delta {
+                        capture = Some(payload);
+                        return Err("OPTIONAL_CAPTURE_FAILED");
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+        worker.join().unwrap();
+        let native = std::fs::read_to_string(dir.path().join("captured.txt")).unwrap();
+        let capture = capture.unwrap();
+        assert_eq!(capture.text, native);
+        assert!(native.starts_with(&format!("{}\n", capture.instructions)));
+        assert_eq!(capture.engine_id, "deepseek");
+        assert_eq!(capture.model_id, "deepseek-flash");
+        assert!(
+            !serde_json::to_string(&capture)
+                .unwrap()
+                .contains("SYNTHETIC_ONLY")
+        );
+    }
+    #[test]
     fn awr_ac06_native_batch_uses_structured_results_and_full_document_context() {
         let (_dir, agent, worker) = fixture("batch", 2, true);
         agent.catalog().unwrap();
@@ -310,6 +371,7 @@ mod tests {
                     match delta {
                         AgentDelta::Text(text) => texts.push(text),
                         AgentDelta::Progress(_) => progress += 1,
+                        AgentDelta::Request(_) => {}
                     };
                     Ok(())
                 })
@@ -432,6 +494,7 @@ pub fn execute_prompt(
         native::Prompt {
             model,
             text,
+            capture_instructions: None,
             structured: false,
             max_bytes,
         },
@@ -791,6 +854,7 @@ mod native {
             Prompt {
                 model: &input.model_id,
                 text: &prompt_text,
+                capture_instructions: input.capture_request.then_some(instructions),
                 structured,
                 max_bytes: MAX_OUTPUT_BYTES,
             },
@@ -845,6 +909,7 @@ mod native {
     pub(super) struct Prompt<'a> {
         pub model: &'a str,
         pub text: &'a str,
+        pub capture_instructions: Option<&'a str>,
         pub structured: bool,
         pub max_bytes: usize,
     }
@@ -884,6 +949,14 @@ mod native {
             "session/prompt",
             json!({"sessionId":rpc.session,"prompt":[{"type":"text","text":prompt.text}]}),
         )?;
+        if let Some(instructions) = prompt.capture_instructions {
+            let _ = emit(AgentDelta::Request(AgentRequestPayload {
+                engine_id: "deepseek".into(),
+                model_id: prompt.model.into(),
+                instructions: instructions.into(),
+                text: prompt.text.into(),
+            }));
+        }
         rpc.active = true;
         let mut raw = String::new();
         let mut emitted_bytes = 0;

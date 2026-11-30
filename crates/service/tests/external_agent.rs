@@ -30,7 +30,7 @@ impl Fixture {
 }
 impl WritingAgent for Fixture {
     fn check(&self, engine: &str, model: &str) -> Result<()> {
-        if engine == "fixture" && model == "gpt-5.4" {
+        if matches!(engine, "fixture" | "codex") && model == "gpt-5.4" {
             Ok(())
         } else {
             Err("AGENT_MODEL_UNAVAILABLE")
@@ -51,6 +51,14 @@ impl WritingAgent for Fixture {
             assert_eq!(input.history[0].reply, "Finished");
         }
         assert_eq!(input.context.project_id.len(), 36);
+        emit(AgentDelta::Request(
+            scenesparrow_service::contracts::AgentRequestPayload {
+                engine_id: input.engine_id.clone(),
+                model_id: input.model_id.clone(),
+                instructions: "Application instructions 中文".into(),
+                text: input.text.clone(),
+            },
+        ))?;
         emit(AgentDelta::Text("Partial 中文".into()))?;
         emit(AgentDelta::Progress("Reading captured document".into()))?;
         if input.instruction == "wait" {
@@ -887,5 +895,78 @@ async fn awr_ac06_ac07_http_batch_scopes_apply_once_and_restore_after_acknowledg
         "AGENT_PROPOSAL_STALE"
     );
     assert_eq!(call(&restarted, &path, Some(body)).await, result);
+    assert_eq!(fixture.calls.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test]
+async fn mai_ac07_request_details_are_authorized_by_project_session_and_turn_and_excluded_from_sse()
+{
+    let (_root, app, fixture, project, _) = setup().await;
+    let base = format!(
+        "/v1/markdown-projects/{}/agent/sessions",
+        project["projectId"].as_str().unwrap()
+    );
+    let (_, session) = call(
+        &app,
+        &base,
+        Some(json!({"requestId":"capture-session","engineId":"codex","modelId":"gpt-5.4"})),
+    )
+    .await;
+    let session = format!("{base}/{}", session["id"].as_str().unwrap());
+    let mut body = request(&project, "captured", "question");
+    body["captureRequest"] = json!(true);
+    let (status, turn) = call(&app, &format!("{session}/turns"), Some(body.clone())).await;
+    assert_eq!(status, 200);
+    settled(&app, &session).await;
+    let path = format!("{session}/turns/{}/request", turn["id"].as_str().unwrap());
+    assert_eq!(raw(&app, &path, None, false, ORIGIN).await.status(), 401);
+    assert_eq!(
+        raw(&app, &path, None, true, "https://foreign.example")
+            .await
+            .status(),
+        403
+    );
+    let (status, details) = call(&app, &path, None).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        details["request"]["instructions"],
+        "Application instructions 中文"
+    );
+    assert_eq!(details["request"]["modelId"], "gpt-5.4");
+    assert_eq!(details["status"], "completed");
+    let (_, other) = call(&app, "/v1/markdown-projects", Some(json!({"text":"Other"}))).await;
+    let wrong_project = path.replace(
+        project["projectId"].as_str().unwrap(),
+        other["projectId"].as_str().unwrap(),
+    );
+    assert_ne!(call(&app, &wrong_project, None).await.0, 200);
+    let wrong_session = path.replace(
+        session.rsplit('/').next().unwrap(),
+        "00000000-0000-4000-8000-000000000001",
+    );
+    assert_eq!(call(&app, &wrong_session, None).await.0, 404);
+    let wrong_turn = path.replace(
+        turn["id"].as_str().unwrap(),
+        "00000000-0000-4000-8000-000000000001",
+    );
+    assert_eq!(call(&app, &wrong_turn, None).await.0, 404);
+    let response = raw(
+        &app,
+        &path.replace("/request", "/events"),
+        None,
+        true,
+        ORIGIN,
+    )
+    .await;
+    let events = String::from_utf8(
+        to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(!events.contains("Application instructions"));
+    let (_, duplicate) = call(&app, &format!("{session}/turns"), Some(body)).await;
+    assert_eq!(duplicate["id"], turn["id"]);
     assert_eq!(fixture.calls.load(Ordering::Acquire), 1);
 }
