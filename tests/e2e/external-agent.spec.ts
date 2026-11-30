@@ -386,9 +386,9 @@ test("EWA-AC03 changing projects preserves the conversation and fences a late st
   await hold(page, "hold");
   await send(page, "Revise old project");
   await expect(page.getByText("Partial reply", { exact: true })).toBeVisible();
-  await page.getByRole("button", { name: "File", exact: true }).click();
+  await page.getByRole("button", { name: "Project", exact: true }).click();
   await page
-    .getByRole("menuitem", { name: "New manuscript", exact: true })
+    .getByRole("menuitem", { name: "New project", exact: true })
     .click();
   await expect(visual(page)).toHaveText("");
   await release(page);

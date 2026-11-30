@@ -46,6 +46,8 @@ import { trapDialogFocus } from "../ui/dialog-focus";
 import type { Editor } from "@tiptap/core";
 import { VideoProject } from "../video/VideoProject";
 import { MarkdownEditor } from "./MarkdownEditor";
+import { useCommandMenu } from "../ui/use-command-menu";
+import { useDialogBackdrop } from "../ui/use-dialog-backdrop";
 import { FileMenu } from "./FileMenu";
 import { MarkdownReview, type ReviewCapture } from "./MarkdownReview";
 import { protectsSource, emptyAnnotations } from "./annotations";
@@ -110,6 +112,9 @@ export function MarkdownWorkspace({
 }) {
   const client = platformClient.markdownProjects!;
   const [videoOpen, setVideoOpen] = useState(false);
+  const videoDrafts = useRef(new Map<string, string>());
+  const [videoExporting, setVideoExporting] = useState(false);
+  const videoExportRunning = useRef(false);
   const preferences = useSyncExternalStore(
     applicationPreferences.subscribe,
     applicationPreferences.getSnapshot,
@@ -203,6 +208,18 @@ export function MarkdownWorkspace({
 
   const sourceInput = useRef<HTMLTextAreaElement>(null);
   const documentMenu = useRef<HTMLDetailsElement>(null);
+  const [documentMenuOpen, setDocumentMenuOpen] = useState(false);
+  const documentHover = useCommandMenu(
+    documentMenu,
+    documentMenuOpen,
+    (open) => {
+      if (documentMenu.current) documentMenu.current.open = open;
+      setDocumentMenuOpen(open);
+    },
+  );
+  const commentsBackdrop = useDialogBackdrop(() => closeComments());
+  const sourceBackdrop = useDialogBackdrop(() => closeSource());
+  const settingsBackdrop = useDialogBackdrop(() => settings.current?.close());
   const [draft, setDraft] = useState<WritingDraft | null>(null);
   const draftRef = useRef<WritingDraft | null>(null);
   const [exchange, setExchange] = useState<ExchangeCandidate | null>(null);
@@ -1380,6 +1397,36 @@ export function MarkdownWorkspace({
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }
+  async function downloadVideo() {
+    const captured = buffer.current;
+    const api = platformClient.videoProjects;
+    if (!captured || !api || videoExportRunning.current) return;
+    videoExportRunning.current = true;
+    setVideoExporting(true);
+    try {
+      const projectId = captured.project.projectId;
+      const video = await api.read(projectId);
+      if (buffer.current !== captured) return;
+      if (!video) {
+        setVideoOpen(true);
+        return;
+      }
+      if (video.projectId !== projectId)
+        throw new ApiError("AGENT_CONTEXT_INVALID");
+      const bytes = await api.bytes(projectId, video.revision, "export");
+      if (buffer.current !== captured) return;
+      deliver(
+        bytes as Uint8Array<ArrayBuffer>,
+        "scenesparrow-video.zip",
+        "application/zip",
+      );
+    } catch (failure) {
+      notice.report(failure);
+    } finally {
+      videoExportRunning.current = false;
+      setVideoExporting(false);
+    }
+  }
   async function downloadProject() {
     if (exchangeRunning.current) return;
     exchangeRunning.current = true;
@@ -1572,6 +1619,12 @@ export function MarkdownWorkspace({
             projectId={current.project.projectId}
             client={platformClient}
             t={t}
+            initialInstruction={
+              videoDrafts.current.get(current.project.projectId) ?? ""
+            }
+            instructionChanged={(value) =>
+              videoDrafts.current.set(current.project.projectId, value)
+            }
             close={() => setVideoOpen(false)}
           />
         ) : null}
@@ -1591,16 +1644,17 @@ export function MarkdownWorkspace({
         <header className="workspace-header">
           <div className="workspace-brand">{t.appName}</div>
           <div className="workspace-actions">
-            {platformClient.videoProjects && current ? (
-              <button
-                className="quiet-button"
-                onClick={() => setVideoOpen(true)}
-              >
-                {t.videoProject}
-              </button>
-            ) : null}
             <FileMenu
               t={t}
+              openVideo={{
+                disabled: !platformClient.videoProjects || !current,
+                run: () => setVideoOpen(true),
+              }}
+              exportVideo={{
+                disabled:
+                  !platformClient.videoProjects || !current || videoExporting,
+                run: () => void downloadVideo(),
+              }}
               create={{
                 disabled: loading || busy,
                 run: () => void open(async () => ""),
@@ -1692,6 +1746,10 @@ export function MarkdownWorkspace({
                       text={view === "outline" ? outlineText : current.text}
                       label={t.workspaceTab_structure}
                       empty={t.noHeadings}
+                      selectionOffset={utf16Offset(
+                        activeBuffer?.text ?? "",
+                        selections[activeKind()]?.range.start ?? 0,
+                      )}
                       onSelect={(offset) => {
                         if (view === "outline") {
                           const outline = outlineEditor.current;
@@ -1967,7 +2025,16 @@ export function MarkdownWorkspace({
                       {aggregateLocks(activeKind())}
                     </span>
                   )}
-                  <details className="document-menu" ref={documentMenu}>
+                  <details
+                    className="document-menu"
+                    ref={documentMenu}
+                    onToggle={(event) =>
+                      setDocumentMenuOpen(event.currentTarget.open)
+                    }
+                    onPointerEnter={documentHover.onPointerEnter}
+                    onPointerLeave={documentHover.onPointerLeave}
+                    onPointerDown={documentHover.onPointerDown}
+                  >
                     <summary
                       aria-label={t.documentMenu}
                       title={t.documentMenu}
@@ -2293,6 +2360,7 @@ export function MarkdownWorkspace({
         </main>
         <dialog
           ref={commentsDialog}
+          {...commentsBackdrop}
           className="markdown-comments-dialog"
           aria-label={t.markdownManageComments}
           onKeyDown={(event) => trapDialogFocus(event, event.currentTarget)}
@@ -2363,6 +2431,7 @@ export function MarkdownWorkspace({
         </dialog>
         <dialog
           ref={sourceDialog}
+          {...sourceBackdrop}
           className="markdown-source-dialog"
           aria-labelledby="markdown-source-title"
           onKeyDown={(event) => trapDialogFocus(event, event.currentTarget)}
@@ -2387,6 +2456,7 @@ export function MarkdownWorkspace({
         </dialog>
         <dialog
           ref={settings}
+          {...settingsBackdrop}
           className="settings-dialog"
           aria-label={t.settings}
           onClose={() => setSettingsSection(null)}

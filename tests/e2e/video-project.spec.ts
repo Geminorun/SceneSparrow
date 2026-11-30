@@ -7,9 +7,8 @@ test("video project exports the official skill and plays a supervised render @we
 }) => {
   test.setTimeout(120000);
   await page.goto("/");
-  await page
-    .getByRole("button", { name: "Video project", exact: true })
-    .click();
+  await page.getByRole("button", { name: "Project", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Open video", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Video project" });
   await dialog.getByRole("button", { name: "Create video project" }).click();
   await expect(
@@ -48,8 +47,31 @@ test("video project exports the official skill and plays a supervised render @we
     .toBe(640);
   await video.evaluate((element) => (element as HTMLVideoElement).pause());
   await dialog.screenshot({
-    path: ".artifacts/video-project/web-playback.png",
+    path: "/tmp/wwp-video-project.png",
   });
+  await dialog
+    .getByRole("textbox", { name: "Ask the Agent", exact: true })
+    .fill("Retain this video draft 中文");
+  await page.mouse.click(2, 2);
+  await expect(dialog).toHaveCount(0);
+  await page.getByRole("button", { name: "Project", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Export", exact: true }).click();
+  const direct = page.waitForEvent("download");
+  await page
+    .getByRole("menuitem", { name: "Remotion project", exact: true })
+    .click();
+  const file = await direct;
+  expect(file.suggestedFilename()).toBe("scenesparrow-video.zip");
+  const { readFile } = await import("node:fs/promises");
+  const { zipEntries } = await import("../fixtures/documents.mjs");
+  const entries = zipEntries(await readFile((await file.path())!));
+  expect(entries["package.json"]).toBeDefined();
+  expect(entries["composition.json"]).toBeDefined();
+  await page.getByRole("button", { name: "Project", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Open video", exact: true }).click();
+  await expect(
+    dialog.getByRole("textbox", { name: "Ask the Agent", exact: true }),
+  ).toHaveValue("Retain this video draft 中文");
 });
 
 test("video Agent request presents a data diff and retains newer typing during adoption", async ({
@@ -133,9 +155,8 @@ test("video Agent request presents a data diff and retains newer typing during a
     },
   );
   await page.goto("/");
-  await page
-    .getByRole("button", { name: "Video project", exact: true })
-    .click();
+  await page.getByRole("button", { name: "Project", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Open video", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Video project" });
   await dialog.getByRole("button", { name: "Create video project" }).click();
   const composer = dialog.getByRole("textbox", { name: "Ask the Agent" });
@@ -149,4 +170,59 @@ test("video Agent request presents a data diff and retains newer typing during a
     dialog.getByText("Applied to this video project."),
   ).toBeVisible();
   await expect(composer).toHaveValue("Keep this next request while I review.");
+});
+
+test("WWP-AC08 Project exports the current Remotion revision and opens create flow when missing", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await expect(page.locator("#markdown-editor")).toBeVisible();
+  const projectId = new URL(page.url()).searchParams.get("project")!;
+  const projectMenu = page.getByRole("button", {
+    name: "Project",
+    exact: true,
+  });
+  async function exportRemotion() {
+    await projectMenu.click();
+    await page.getByRole("menuitem", { name: "Export", exact: true }).click();
+    await page
+      .getByRole("menuitem", { name: "Remotion project", exact: true })
+      .click();
+  }
+  await exportRemotion();
+  const dialog = page.getByRole("dialog", {
+    name: "Video project",
+    exact: true,
+  });
+  await expect(dialog).toBeVisible();
+  await dialog
+    .getByRole("button", { name: "Create video project", exact: true })
+    .click();
+  await expect(
+    dialog.getByRole("textbox", { name: "Ask the Agent", exact: true }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  const persisted = await (
+    await page.request.get(`/api/v1/markdown-projects/${projectId}/video`)
+  ).json();
+  const exported = page.waitForRequest((request) =>
+    request.url().includes("/video/export"),
+  );
+  const download = page.waitForEvent("download");
+  await exportRemotion();
+  const request = new URL((await exported).url());
+  expect(request.pathname).toBe(
+    `/api/v1/markdown-projects/${projectId}/video/export`,
+  );
+  expect(request.searchParams.get("revision")).toBe(persisted.revision);
+  const file = await download;
+  expect(file.suggestedFilename()).toBe("scenesparrow-video.zip");
+  const { readFile } = await import("node:fs/promises");
+  const { zipEntries } = await import("../fixtures/documents.mjs");
+  const entries = zipEntries(await readFile((await file.path())!));
+  expect(JSON.parse(entries["composition.json"].toString())).toEqual(
+    persisted.composition,
+  );
+  expect(entries["package.json"]).toBeDefined();
+  expect(entries["manuscript.md"]).toBeUndefined();
 });

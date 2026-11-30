@@ -15,11 +15,15 @@ export function VideoProject({
   client,
   t,
   close,
+  initialInstruction,
+  instructionChanged,
 }: {
   projectId: string;
   client: PlatformClient;
   t: typeof en;
   close: () => void;
+  initialInstruction: string;
+  instructionChanged: (value: string) => void;
 }) {
   const api = client.videoProjects!;
   const notice = useNoticeOwner();
@@ -27,8 +31,8 @@ export function VideoProject({
   const [project, setProject] = useState<Project | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [instruction, setInstruction] = useState("");
-  const input = useRef("");
+  const [instruction, setInstruction] = useState(initialInstruction);
+  const input = useRef(initialInstruction);
   const [choice, setChoice] = useState<{
     engineId: string;
     modelId: string;
@@ -137,6 +141,7 @@ export function VideoProject({
       if (mounted.current && input.current === captured) {
         input.current = "";
         setInstruction("");
+        instructionChanged("");
       }
       return result;
     });
@@ -172,7 +177,12 @@ export function VideoProject({
     ["direction", t.videoDirection],
   ];
   return (
-    <WritingDialog title={t.videoProject} close={close} closeLabel={t.close}>
+    <WritingDialog
+      title={t.videoProject}
+      close={close}
+      closeLabel={t.close}
+      lightDismiss
+    >
       <section className="video-project" aria-busy={busy}>
         {!project ? (
           <>
@@ -300,6 +310,7 @@ export function VideoProject({
                 onChange={(event) => {
                   input.current = event.target.value;
                   setInstruction(event.target.value);
+                  instructionChanged(event.target.value);
                 }}
                 placeholder={t.videoInstructionExample}
               />

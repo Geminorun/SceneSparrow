@@ -3,6 +3,8 @@
 The file-backed Web workbench follows [Markdown block controls and Agent review](markdown-agent-interaction.md).
 The same project ID owns `manuscript.md`, `outline.md` and the optional `video/`
 directory. Keep the current three panes, document typography and project writer.
+See [validation](../validation/writing-workbench-polish.md) for the delivered
+flows and check results.
 
 | Task    | Scope                        | Acceptance  |
 | ------- | ---------------------------- | ----------- |

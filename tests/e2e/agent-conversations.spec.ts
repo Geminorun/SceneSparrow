@@ -486,9 +486,9 @@ test("AWR-AC03 history survives refresh, reopens saved context and keeps project
     page.getByRole("button", { name: "Stop", exact: true }),
   ).toBeVisible();
   await expect.poll(state.waiting).toBe(true);
-  await page.getByRole("button", { name: "File", exact: true }).click();
+  await page.getByRole("button", { name: "Project", exact: true }).click();
   await page
-    .getByRole("menuitem", { name: "New manuscript", exact: true })
+    .getByRole("menuitem", { name: "New project", exact: true })
     .click();
   await expect
     .poll(() => new URL(page.url()).searchParams.get("project"))
@@ -694,13 +694,14 @@ test("MAI-AC05–06 / AWR-AC06/12 ordinary send captures the document notes and 
     ).toBeDisabled();
     await review.getByRole("button", { name: "Previous", exact: true }).click();
     if (width === 960) await page.keyboard.press("Escape");
-    else
-      await review.getByRole("button", { name: "Close", exact: true }).click();
+    else await page.mouse.click(2, 2);
     await expect(review).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Review changes", exact: true }),
     ).toBeFocused();
   }
+  await expect(composer(page)).toHaveValue("Keep this unsent draft");
+  expect(pendingOwner.turns[0]!.proposal).toEqual(pendingProposal);
   expect((await (await page.request.get(docPath)).json()).text).toBe(text);
   await expect(page.locator(".agent-pending-comments")).toHaveText(
     "Open comments: 3",
@@ -1013,6 +1014,15 @@ test("MAI-AC07–08 Web details show saved session and opt-in requests with copy
   expect(JSON.parse(await readFile((await file.path())!, "utf8"))).toEqual(
     owner,
   );
+  await page.mouse.click(2, 2);
+  await expect(dialog).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "History", exact: true }),
+  ).toBeFocused();
+  await openHistory(page);
+  await page
+    .getByRole("button", { name: "Session details", exact: true })
+    .click();
   await dialog.getByLabel("Details content").selectOption(owner.turns[0]!.id);
   await expect(
     dialog.getByText("JSON copied.", { exact: true }),
@@ -1183,4 +1193,44 @@ test("WWP-AC02 model switching keeps the conversation and freezes accepted turns
     .getByRole("button", { name: "New conversation", exact: true })
     .click();
   await expect(page.locator(".agent-turn")).toHaveCount(0);
+});
+
+test("WWP-AC06 Agent hover menus preserve the composer caret and explicit History focuses search", async ({
+  page,
+}) => {
+  await fixture(page);
+  await page.goto("/");
+  const input = composer(page);
+  await input.fill("Keep my unsent instruction 中文");
+  await input.focus();
+  const history = page.getByRole("button", { name: "History", exact: true });
+  await history.hover();
+  const search = page.getByRole("textbox", {
+    name: "Search conversations",
+    exact: true,
+  });
+  await expect(search).toBeVisible();
+  await expect(input).toBeFocused();
+  await search.hover();
+  await expect(input).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(search).toBeHidden();
+  await expect(input).toBeFocused();
+  await page.waitForTimeout(250);
+  await expect(search).toBeHidden();
+  await history.click();
+  await expect(search).toBeFocused();
+  await input.click();
+  await expect(search).toBeHidden();
+  await expect(input).toBeFocused();
+  await page.getByRole("button", { name: "Add action", exact: true }).hover();
+  const add = page.locator(".agent-add-menu");
+  await expect(add).toBeVisible();
+  await add
+    .getByRole("button", { name: "Write Draft from Outline", exact: true })
+    .hover();
+  await expect(input).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(add).toBeHidden();
+  await expect(input).toHaveValue("Keep my unsent instruction 中文");
 });

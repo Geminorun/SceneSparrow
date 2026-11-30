@@ -51,3 +51,25 @@ guards, and comment ownership. The root passed four focused Chromium cases
 and seven core tests. The final detached-anchor test also passed after the
 protection correction. Review captures at 1280 and 960 px verified the shared
 reading column and single action bar.
+
+## WWP-T03 — Menus, contents, and project
+
+Small menus use shared delayed pointer opening and outside or Escape dismissal.
+Hover preserves the editor's caret. Keyboard and touch can open the same
+menus explicitly. Native backdrop dismissal delegates to each dialog's existing
+close path. The browser tests covered unsent input, unapplied proposals,
+source selection, and pointer drags that start inside the dialog.
+
+Contents rows use heading depth and current location. Duplicate titles still
+jump to their own positions. The Project menu opens the current project's video
+and exports its saved Remotion revision. It retains Markdown and manuscript and
+outline exchange ZIP under their existing formats. An absent video opens the
+create flow. The mounted workbench retains unsent video instructions by project.
+
+The implementation passed 23 combined Chromium cases, editor typecheck,
+Web production build, formatting, and diff whitespace. Independent Ponytail
+Review traced menu and dialog callers, navigation offsets, and project export
+ownership. The root checked the menu and contents captures and passed the full
+78-case Markdown Chromium suite, including Chinese touch, review recovery,
+and actual video rendering and export. Workspace typecheck, contract checks,
+and formatting passed. Native desktop and live providers remain unverified.

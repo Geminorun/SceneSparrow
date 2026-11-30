@@ -1,5 +1,4 @@
 import {
-  useEffect,
   useId,
   useLayoutEffect,
   useRef,
@@ -8,6 +7,7 @@ import {
   type ReactNode,
 } from "react";
 import type en from "../locales/en.json";
+import { useCommandMenu } from "../ui/use-command-menu";
 
 type Action = { run: () => void; disabled?: boolean };
 
@@ -25,6 +25,8 @@ export function FileMenu({
   save,
   exportMarkdown,
   exportProject,
+  openVideo,
+  exportVideo,
 }: {
   t: typeof en;
   create: Action;
@@ -32,6 +34,8 @@ export function FileMenu({
   save: Action;
   exportMarkdown: Action;
   exportProject: Action & { savesFirst: boolean };
+  openVideo: Action;
+  exportVideo: Action;
 }) {
   const id = useId();
   const root = useRef<HTMLDivElement>(null);
@@ -39,14 +43,29 @@ export function FileMenu({
   const menu = useRef<HTMLDivElement>(null);
   const exportTrigger = useRef<HTMLButtonElement>(null);
   const exportMenu = useRef<HTMLDivElement>(null);
-  const initialFocus = useRef<"first" | "last" | "export">("first");
+  const initialFocus = useRef<"first" | "last" | "export" | null>(null);
+  const exportRoot = useRef<HTMLDivElement>(null);
   const [panel, setPanel] = useState<"file" | "export" | null>(null);
   const open = panel !== null;
   const exporting = panel === "export";
+  const hover = useCommandMenu(root, open, (value) => {
+    initialFocus.current = null;
+    if (!value) exportHover.onPointerDown();
+    setPanel(value ? "file" : null);
+  });
+  const exportHover = useCommandMenu(
+    exportRoot,
+    exporting,
+    (value) => {
+      initialFocus.current = null;
+      setPanel(value ? "export" : "file");
+    },
+    false,
+  );
   const apple = /Mac|iPhone|iPad|iPod/.test(navigator.platform);
 
   useLayoutEffect(() => {
-    if (!panel) return;
+    if (!panel || !initialFocus.current) return;
     if (initialFocus.current === "export") exportTrigger.current?.focus();
     else {
       const items = menuItems(
@@ -56,23 +75,16 @@ export function FileMenu({
     }
   }, [panel]);
 
-  useEffect(() => {
-    if (!open) return;
-    function dismiss(event: PointerEvent) {
-      if (event.target instanceof Node && !root.current?.contains(event.target))
-        setPanel(null);
-    }
-    document.addEventListener("pointerdown", dismiss);
-    return () => document.removeEventListener("pointerdown", dismiss);
-  }, [open]);
-
   function show(next: "file" | "export", focus: typeof initialFocus.current) {
+    hover.onPointerDown();
+    exportHover.onPointerDown();
     initialFocus.current = focus;
     setPanel(next);
   }
 
   function close() {
-    setPanel(null);
+    hover.setOpen(false);
+    exportHover.onPointerDown();
     trigger.current?.focus();
   }
 
@@ -136,6 +148,9 @@ export function FileMenu({
     <div
       className="file-menu"
       ref={root}
+      onPointerEnter={hover.onPointerEnter}
+      onPointerLeave={hover.onPointerLeave}
+      onPointerDown={hover.onPointerDown}
       onKeyDown={navigate}
       onBlur={(event) => {
         if (
@@ -154,9 +169,14 @@ export function FileMenu({
         aria-controls={id}
         onClick={() => (open ? close() : show("file", "first"))}
         onKeyDown={(event) => {
-          if (open || !["ArrowUp", "ArrowDown"].includes(event.key)) return;
+          if (!["ArrowUp", "ArrowDown"].includes(event.key)) return;
           event.preventDefault();
+          event.stopPropagation();
           show("file", event.key === "ArrowUp" ? "last" : "first");
+          if (panel === "file")
+            menuItems(menu.current)
+              .at(event.key === "ArrowUp" ? -1 : 0)
+              ?.focus();
         }}
       >
         {t.markdownFileMenu}
@@ -171,6 +191,7 @@ export function FileMenu({
       >
         {item(create, t.markdownNew)}
         {item(importFile, t.markdownImport)}
+        {item(openVideo, t.videoOpen)}
         <div role="separator" />
         {item(
           save,
@@ -180,7 +201,14 @@ export function FileMenu({
           </>,
           apple ? "Meta+S" : "Control+S",
         )}
-        <div className="file-menu-export" role="none">
+        <div
+          className="file-menu-export"
+          role="none"
+          ref={exportRoot}
+          onPointerEnter={exportHover.onPointerEnter}
+          onPointerLeave={exportHover.onPointerLeave}
+          onPointerDown={exportHover.onPointerDown}
+        >
           <button
             type="button"
             ref={exportTrigger}
@@ -189,7 +217,11 @@ export function FileMenu({
             aria-haspopup="menu"
             aria-controls={`${id}-export`}
             aria-expanded={exporting}
-            disabled={exportMarkdown.disabled && exportProject.disabled}
+            disabled={
+              exportMarkdown.disabled &&
+              exportProject.disabled &&
+              exportVideo.disabled
+            }
             onClick={() =>
               exporting ? show("file", "export") : show("export", "first")
             }
@@ -212,6 +244,7 @@ export function FileMenu({
                 ? t.markdownSaveExportProject
                 : t.markdownExportProject,
             )}
+            {item(exportVideo, t.videoRemotionExport)}
           </div>
         </div>
       </div>

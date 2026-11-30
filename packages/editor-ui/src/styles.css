@@ -2613,7 +2613,7 @@ body > .notifications {
 .file-menu-formats {
   inset-block-start: -5px;
   inset-inline-start: calc(100% + 5px);
-  width: min(168px, 100%);
+  width: min(240px, calc(100vw - 68px));
 }
 
 @media (max-width: 480px) {
@@ -3353,4 +3353,27 @@ body > .notifications {
   .agent-review-footer .agent-toolbar {
     gap: 6px;
   }
+}
+
+/* Contents rows are navigation; manuscript list markers remain untouched. */
+.heading-navigation ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.heading-navigation li {
+  margin: 2px 0;
+}
+.heading-navigation button {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  text-align: start;
+  padding: 6px 8px;
+  color: var(--ink);
+}
+.heading-navigation button[aria-current="location"] {
+  background: var(--hover);
+  color: var(--accent);
 }

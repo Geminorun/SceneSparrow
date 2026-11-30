@@ -1,3 +1,5 @@
+import { useCommandMenu } from "../ui/use-command-menu";
+import { useDialogBackdrop } from "../ui/use-dialog-backdrop";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 import type {
@@ -156,6 +158,7 @@ export function AgentConversation({
       if (dialog?.open) dialog.close();
     };
   }, [reviewTurn, active]);
+  const reviewBackdrop = useDialogBackdrop(dismissReview);
   const textRef = useRef(text);
   textRef.current = text;
   const draftEpoch = useRef(0),
@@ -171,6 +174,23 @@ export function AgentConversation({
     follow = useRef(true),
     historyMenu = useRef<HTMLDivElement>(null),
     historyTrigger = useRef<HTMLButtonElement>(null);
+  const moreMenu = useRef<HTMLDivElement>(null);
+  const historySearch = useRef<HTMLInputElement>(null);
+  const renameInput = useRef<HTMLInputElement>(null);
+  const focusHistory = useRef(false);
+  const historyHover = useCommandMenu(historyMenu, historyOpen, (open) => {
+    setHistoryOpen(open);
+  });
+  const moreHover = useCommandMenu(moreMenu, more, setMore);
+  useEffect(() => {
+    if (renaming) renameInput.current?.focus();
+  }, [renaming]);
+  useEffect(() => {
+    if (!historyOpen) return;
+    if (focusHistory.current) historySearch.current?.focus();
+    focusHistory.current = false;
+    void refreshHistory().catch(notice.report);
+  }, [historyOpen]);
   const notice = useNoticeOwner(),
     openSettings = useOpenSettings();
   const redraw = () => {
@@ -363,15 +383,6 @@ export function AgentConversation({
     if (active && follow.current && transcript.current)
       transcript.current.scrollTop = transcript.current.scrollHeight;
   }, [turns, generations, active]);
-  useEffect(() => {
-    if (!historyOpen) return;
-    const close = (event: PointerEvent) => {
-      if (!historyMenu.current?.contains(event.target as Node))
-        setHistoryOpen(false);
-    };
-    window.addEventListener("pointerdown", close);
-    return () => window.removeEventListener("pointerdown", close);
-  }, [historyOpen]);
   async function fresh() {
     detach();
     session.current = null;
@@ -796,14 +807,21 @@ export function AgentConversation({
       )}
       <header className="agent-heading">
         <strong title={title}>{title || t.agentConversation}</strong>
-        <div ref={historyMenu} className="agent-history-anchor">
+        <div
+          ref={historyMenu}
+          className="agent-history-anchor"
+          onPointerEnter={historyHover.onPointerEnter}
+          onPointerLeave={historyHover.onPointerLeave}
+          onPointerDown={historyHover.onPointerDown}
+        >
           <button
             ref={historyTrigger}
             className="quiet-button"
             aria-expanded={historyOpen}
             onClick={() => {
-              setHistoryOpen(!historyOpen);
-              void refreshHistory().catch(notice.report);
+              focusHistory.current = !historyOpen;
+              historyHover.setOpen(!historyOpen);
+              if (historyOpen) historyTrigger.current?.focus();
             }}
           >
             {t.agentHistory}
@@ -845,7 +863,7 @@ export function AgentConversation({
                 </>
               )}
               <input
-                autoFocus
+                ref={historySearch}
                 aria-label={t.agentHistorySearch}
                 placeholder={t.agentHistorySearch}
                 value={search}
@@ -879,7 +897,7 @@ export function AgentConversation({
                           }}
                         >
                           <input
-                            autoFocus
+                            ref={renameInput}
                             aria-label={t.agentRename}
                             value={rename}
                             onChange={(event) => setRename(event.target.value)}
@@ -1243,12 +1261,18 @@ export function AgentConversation({
           }}
         />
         <div className="agent-toolbar agent-composer-toolbar">
-          <div className="agent-add-anchor">
+          <div
+            className="agent-add-anchor"
+            ref={moreMenu}
+            onPointerEnter={moreHover.onPointerEnter}
+            onPointerLeave={moreHover.onPointerLeave}
+            onPointerDown={moreHover.onPointerDown}
+          >
             <button
               className="quiet-button"
               aria-label={t.agentAdd}
               aria-expanded={more}
-              onClick={() => setMore(!more)}
+              onClick={() => moreHover.setOpen(!more)}
             >
               ＋
             </button>
@@ -1344,6 +1368,7 @@ export function AgentConversation({
         createPortal(
           <dialog
             ref={reviewDialog}
+            {...reviewBackdrop}
             className="agent-review-dialog"
             onKeyDown={(event) => trapDialogFocus(event, event.currentTarget)}
             aria-label={t.agentReviewChanges}

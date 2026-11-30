@@ -1,3 +1,4 @@
+import { useDialogBackdrop } from "./use-dialog-backdrop";
 import { useEffect, useRef, type ReactNode } from "react";
 import { trapDialogFocus } from "./dialog-focus";
 
@@ -6,15 +7,20 @@ export function WritingDialog({
   close,
   closeLabel,
   closeDisabled = false,
+  lightDismiss = false,
   children,
 }: {
   title: string;
   close: () => void;
   closeLabel: string;
   closeDisabled?: boolean;
+  lightDismiss?: boolean;
   children: ReactNode;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
+  const backdrop = useDialogBackdrop(() => {
+    if (lightDismiss && !closeDisabled) close();
+  });
   useEffect(() => {
     const node = dialog.current;
     const previous =
@@ -29,6 +35,7 @@ export function WritingDialog({
   }, []);
   return (
     <dialog
+      {...backdrop}
       className="writing-dialog"
       ref={dialog}
       aria-label={title}
