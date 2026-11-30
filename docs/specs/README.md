@@ -61,6 +61,10 @@ The [Markdown outline and shared document review](markdown-outline-review.md)
 spec covers the saved outline, shared locks and comments, and per-document Agent ZIP
 review in the Web workspace.
 
+The [Markdown block controls and Agent review](markdown-agent-interaction.md)
+spec covers block selection, editing and locks, a compact Agent composer,
+document-width proposal review, and Web send details.
+
 The [external writing Agent and Claudian port](external-writing-agent.md)
 spec covers the Web conversation, Agent settings, a Codex adapter, and guarded
 selection edits.
