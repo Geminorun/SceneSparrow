@@ -73,6 +73,7 @@ export function AgentConversation({
   jump,
   generate,
   openGeneration,
+  generationSaved,
   draftAction,
   generationBusy,
 }: {
@@ -103,6 +104,7 @@ export function AgentConversation({
     conversation: () => Promise<string>,
   ) => Promise<boolean>;
   openGeneration: (generation: AgentGeneration) => Promise<void>;
+  generationSaved: (generation: AgentGeneration) => boolean;
   draftAction?: { current: (() => void) | null };
   generationBusy?: (busy: boolean) => void;
 }) {
@@ -1136,6 +1138,11 @@ export function AgentConversation({
               ) : null}
               {entry.text && (
                 <>
+                  {generationSaved(entry) && (
+                    <p className="muted" role="status">
+                      {t.markdownDraftSaved}
+                    </p>
+                  )}
                   <details>
                     <summary>{t.agentGenerationResult}</summary>
                     <pre>{entry.text}</pre>
@@ -1146,7 +1153,9 @@ export function AgentConversation({
                     }
                   >
                     {entry.kind === "draft"
-                      ? t.markdownDraftPreview
+                      ? generationSaved(entry)
+                        ? t.markdownOpenManuscript
+                        : t.markdownDraftPreview
                       : t.writingOutline}
                   </button>
                 </>

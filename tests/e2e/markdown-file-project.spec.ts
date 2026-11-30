@@ -470,6 +470,7 @@ async function openGenerationMenu(page: Page, label = "Add action") {
     await page.getByRole("button", { name: label, exact: true }).click();
 }
 async function generateFromComposer(page: Page, kind: "outline" | "draft") {
+  if (kind === "draft") page.once("dialog", (dialog) => dialog.accept());
   await openGenerationMenu(page);
   await page
     .getByRole("button", {
@@ -495,7 +496,7 @@ async function savedFile(page: Page) {
   });
 }
 
-test("@web-smoke WFW-AC03: generate directly into the outline and review drafts separately", async ({
+test("@web-smoke WWP-AC10: generated drafts save directly and reopen with both files", async ({
   page,
 }) => {
   const submitted = await mockWriting(page, (kind) =>
@@ -504,74 +505,55 @@ test("@web-smoke WFW-AC03: generate directly into the outline and review drafts 
       : "# Draft\n\nGenerated 中文.",
   );
   await page.goto("/");
-  await editor(page).fill("Original saved manuscript");
-  await save(page);
-  await expect(page.getByTestId("save-status")).toHaveText("Saved");
   await preferences(page, "off");
   await beginWriting(page);
+  await outlineEditor(page).locator("li").click();
+  await outlineEditor(page).press("End");
+  await outlineEditor(page).pressSequentially(" user ending");
+  await generateFromComposer(page, "draft");
+  await expect(editor(page)).toHaveText("DraftGenerated 中文.");
+  await expect(editor(page).locator("script")).toHaveCount(0);
   await expect(
     page.getByRole("button", { name: "Outline preview", exact: true }),
   ).toHaveCount(0);
-  expect((await outlineFile(page)).text).toBe("# Outline\n\n- Opening");
-  await manuscript(page);
-  await outlineTab(page);
-  const outline = page.getByRole("textbox", {
-    name: "Editable outline",
-    exact: true,
-  });
-  await outline.locator("li").click();
-  await outline.press("End");
-  await outline.pressSequentially(" user ending");
-  await generateFromComposer(page, "draft");
-  const preview = page.getByRole("region", {
-    name: "Draft preview",
-    exact: true,
-    includeHidden: true,
-  });
-  await expect(
-    preview.getByRole("heading", { name: "Draft", exact: true }),
-  ).toBeVisible();
-  await expect(preview.locator("script")).toHaveCount(0);
   expect(submitted[1].outline).toContain("Opening user ending");
-  expect((await savedFile(page)).text).toBe("Original saved manuscript");
-  await manuscript(page);
-  await expect(editor(page)).toHaveText("Original saved manuscript");
-  await page
-    .locator(".agent-turn")
-    .last()
-    .getByRole("button", { name: "Draft preview", exact: true })
-    .click();
-  await preview
-    .getByRole("button", { name: "Back to manuscript", exact: true })
-    .click();
-  expect((await savedFile(page)).text).toBe("Original saved manuscript");
-  await generateFromComposer(page, "draft");
-  await preview.getByRole("button", { name: "Use Draft", exact: true }).click();
-  await expect(editor(page)).toHaveText(/^Draft/);
-  expect((await savedFile(page)).text).toMatch(/^# Draft/);
-  await page.reload();
-  await expect(editor(page)).toHaveText(/^Draft/);
+  expect((await savedFile(page)).text).toBe("# Draft\n\nGenerated 中文.");
   await expect(
     page.getByRole("region", { name: "Draft preview", exact: true }),
   ).toHaveCount(0);
+  await expect(page.locator(".agent-turn").last()).toContainText(
+    "Saved to manuscript.md",
+  );
   await outlineTab(page);
-  await expect(
-    page.getByRole("textbox", { name: "Message to Agent", exact: true }),
-  ).toHaveValue("");
-  await expect(
-    page.getByRole("textbox", { name: "Editable outline", exact: true }),
-  ).toContainText("Opening user ending");
-  await page.getByRole("button", { name: "Settings", exact: true }).click();
-  await expect(
-    page.getByRole("dialog", { name: "Settings", exact: true }),
-  ).toBeVisible();
-  await page.getByRole("button", { name: "Agent", exact: true }).click();
   await page
-    .getByText("Advanced: direct API compatibility", { exact: true })
+    .getByRole("button", { name: "Open manuscript", exact: true })
     .click();
-  await expect(
-    page.getByRole("button", { name: "Default models", exact: true }),
-  ).toBeVisible();
+  await expect(editor(page)).toBeVisible();
+  await page.reload();
+  await expect(editor(page)).toHaveText("DraftGenerated 中文.");
+  await outlineTab(page);
+  await expect(outlineEditor(page)).toContainText("Opening user ending");
+  await page
+    .getByRole("button", { name: "Open manuscript", exact: true })
+    .click();
+  await expect(editor(page)).toBeVisible();
+  await editor(page).fill("Later saved manuscript edits");
+  await save(page);
+  await expect(page.getByTestId("save-status")).toHaveText("Saved");
+  const laterSaved = (await savedFile(page)).text;
+  await page.reload();
+  await expect(editor(page)).toHaveText("Later saved manuscript edits");
+  const result = page.locator(".agent-turn").last();
+  await expect(result).not.toContainText("Saved to manuscript.md");
+  await result.getByText("Generated result", { exact: true }).click();
+  await expect(result.locator("pre")).toHaveText("# Draft\n\nGenerated 中文.");
+  await result
+    .getByRole("button", { name: "Draft preview", exact: true })
+    .click();
+  await expect(page.getByRole("alert")).toContainText(
+    "changed since generation began",
+  );
+  expect((await savedFile(page)).text).toBe(laterSaved);
 });
 
 test("WFW-AC04: repeated clicks dispatch once, typing stays writable, conflicts retain both texts and switched projects ignore late drafts", async ({
@@ -596,6 +578,7 @@ test("WFW-AC04: repeated clicks dispatch once, typing stays writable, conflicts 
     name: "Write Draft from Outline",
     exact: true,
   });
+  page.once("dialog", (dialog) => dialog.accept());
   await generate.evaluate((button) => {
     (button as HTMLButtonElement).click();
     (button as HTMLButtonElement).click();
@@ -650,13 +633,6 @@ test("WFW-AC03–04: in-flight adoption preserves newer input and pauses autosav
   await preferences(page, "after_delay", "5");
   await beginWriting(page);
   await manuscript(page);
-  await generateFromComposer(page, "draft");
-  const preview = page.getByRole("region", {
-    name: "Draft preview",
-    exact: true,
-    includeHidden: true,
-  });
-  await expect(preview).toBeVisible();
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {
     release = resolve;
@@ -672,12 +648,14 @@ test("WFW-AC03–04: in-flight adoption preserves newer input and pauses autosav
     await gate;
     await route.fulfill({ response });
   });
-  await preview.getByRole("button", { name: "Use Draft", exact: true }).click();
+  await generateFromComposer(page, "draft");
   await arrived;
   await manuscript(page);
   await editor(page).fill("Newer local keystrokes while adopting");
   release();
-  await expect(preview).toHaveCount(0);
+  await expect(
+    page.getByRole("region", { name: "Draft preview", exact: true }),
+  ).toHaveCount(0);
   await expect(editor(page)).toHaveText(
     "Newer local keystrokes while adopting",
   );
@@ -709,6 +687,7 @@ test("@web-smoke WFW-AC04: model errors use the selected locale and retain the m
   await page
     .getByRole("combobox", { name: "Language", exact: true })
     .selectOption("zh-CN");
+  page.once("dialog", (dialog) => dialog.accept());
   await openGenerationMenu(page, "添加操作");
   await page
     .getByRole("button", { name: "根据大纲写草稿", exact: true })
@@ -762,13 +741,6 @@ test("WFW-AC03: adoption waits for an in-flight save of exactly the captured tex
   await save(page);
   await arrived;
   await generateFromComposer(page, "draft");
-  const preview = page.getByRole("region", {
-    name: "Draft preview",
-    exact: true,
-    includeHidden: true,
-  });
-  await expect(preview).toBeVisible();
-  await preview.getByRole("button", { name: "Use Draft", exact: true }).click();
   expect(writes).toBe(1);
   release();
   await expect(editor(page)).toHaveText("Draft after pending save");
@@ -1232,7 +1204,11 @@ test("MOR-AC03: blank brief, failed outline save prevents dispatch, stale draft 
 test("MOR-AC03: an outline saved in another browser atomically rejects draft adoption and retains preview", async ({
   page,
 }) => {
-  await mockWriting(page, () => "# Retained draft\n\nEarlier saved outline");
+  let release!: (text: string) => void;
+  const held = new Promise<string>((resolve) => {
+    release = resolve;
+  });
+  const submitted = await mockWriting(page, () => held);
   await page.goto("/");
   await expect(editor(page)).toBeVisible();
   await preferences(page, "off");
@@ -1243,7 +1219,7 @@ test("MOR-AC03: an outline saved in another browser atomically rejects draft ado
     name: "Draft preview",
     exact: true,
   });
-  await expect(preview).toBeVisible();
+  await expect.poll(() => submitted.length).toBe(1);
   const outline = await outlineFile(page);
   expect(
     (
@@ -1258,7 +1234,7 @@ test("MOR-AC03: an outline saved in another browser atomically rejects draft ado
       )
     ).ok(),
   ).toBe(true);
-  await preview.getByRole("button", { name: "Use Draft", exact: true }).click();
+  release("# Retained draft\n\nEarlier saved outline");
   await expect(preview).toContainText("changed since generation began");
   await expect(
     preview.getByRole("button", { name: "Use Draft", exact: true }),
@@ -1387,13 +1363,7 @@ test("@web-smoke MOR-AC04: shared block locks survive reload, guard source and v
   await page
     .locator(".markdown-editor-shell")
     .filter({ has: editor(page) })
-    .getByRole("button", { name: "Select block", exact: true })
-    .click();
-  await page
-    .getByRole("button", { name: "Block actions", exact: true })
-    .click();
-  await page
-    .getByRole("menuitem", { name: "Lock blocks (1)", exact: true })
+    .getByRole("button", { name: "Lock block", exact: true })
     .click();
   await expect
     .poll(async () => (await annotationsFile(page, "manuscript")).locks.length)
@@ -2047,10 +2017,6 @@ for (const width of [1280, 960]) {
     await firstLock.focus();
     await expect(firstLock).toBeFocused();
     await firstLock.press("Enter");
-    await firstLock.press("ArrowDown");
-    await page
-      .getByRole("menuitem", { name: "Lock blocks (1)", exact: true })
-      .click();
     await expect(outline.locator("h1")).toHaveClass(/markdown-locked-block/);
     const after = await outline.locator("h1").boundingBox();
     expect(after?.x).toBe(before?.x);
@@ -2156,10 +2122,6 @@ for (const width of [1280, 960]) {
       .first();
     await manuscriptLock.focus();
     await manuscriptLock.press("Enter");
-    await manuscriptLock.press("ArrowDown");
-    await page
-      .getByRole("menuitem", { name: "Lock blocks (1)", exact: true })
-      .click();
     await expect(editor(page).locator("p").first()).toHaveClass(
       /markdown-locked-block/,
     );
@@ -2281,11 +2243,8 @@ test("MAI-AC01–03: block gestures, subtree delete/undo, legacy unlock and real
     Array.from({ length: 12 }, (_, i) => `后续段落 ${i}。`).join("\n\n");
   await importFile(page, Buffer.from(raw));
   const canvas = page.locator(".document-layout .markdown-editor-shell");
-  const handles = canvas.getByRole("button", {
-    name: "Select block",
-    exact: true,
-  });
-  await handles.nth(3).click({ force: true });
+  const handles = canvas.locator(".markdown-block-controls button");
+  await handles.nth(3).click({ force: true, modifiers: ["ControlOrMeta"] });
   await handles.nth(3).press("ArrowDown");
   await page
     .getByRole("menuitem", { name: "Lock blocks (1)", exact: true })
@@ -2296,10 +2255,10 @@ test("MAI-AC01–03: block gestures, subtree delete/undo, legacy unlock and real
   await expect(editor(page).locator("li").first()).not.toHaveClass(
     /markdown-locked-block/,
   );
-  await handles.nth(2).click({ force: true });
+  await handles.nth(2).click({ force: true, modifiers: ["ControlOrMeta"] });
   await handles.nth(2).press("Delete");
   await expect(editor(page).locator("li")).toHaveCount(4);
-  await handles.nth(3).click({ force: true });
+  await handles.nth(3).click({ force: true, modifiers: ["ControlOrMeta"] });
   await handles.nth(3).press("ArrowDown");
   await page
     .getByRole("menuitem", { name: "Unlock blocks (1)", exact: true })
@@ -2319,7 +2278,7 @@ test("MAI-AC01–03: block gestures, subtree delete/undo, legacy unlock and real
   await expect(editor(page).locator("li")).toHaveCount(3);
   await page.keyboard.press("ControlOrMeta+z");
   await expect(editor(page).locator("li")).toHaveCount(4);
-  await handles.nth(2).click({ force: true });
+  await handles.nth(2).click({ force: true, modifiers: ["ControlOrMeta"] });
   await editor(page).locator("li").first().click({ button: "right" });
   await expect(
     page.getByRole("menuitem", { name: "Delete blocks (3)", exact: true }),
@@ -2330,7 +2289,8 @@ test("MAI-AC01–03: block gestures, subtree delete/undo, legacy unlock and real
   await expect(editor(page).locator("li")).toHaveText(["兄弟"]);
   await page.keyboard.press("ControlOrMeta+z");
   await expect(editor(page).locator("li")).toHaveCount(4);
-  await handles.first().click({ force: true });
+  await handles.first().press("Escape");
+  await handles.first().click({ force: true, modifiers: ["ControlOrMeta"] });
   await handles.nth(1).click({ modifiers: ["Shift"], force: true });
   await editor(page).locator("h1").click({ button: "right" });
   await expect(
@@ -2345,7 +2305,8 @@ test("MAI-AC01–03: block gestures, subtree delete/undo, legacy unlock and real
         (await annotationsFile(page, "manuscript")).locks[0]?.anchors.length,
     )
     .toBe(2);
-  await handles.first().click({ force: true });
+  await handles.first().press("Escape");
+  await handles.first().click({ force: true, modifiers: ["ControlOrMeta"] });
   await handles.first().press("ArrowDown");
   await page
     .getByRole("menuitem", { name: "Unlock blocks (1)", exact: true })
@@ -2356,7 +2317,8 @@ test("MAI-AC01–03: block gestures, subtree delete/undo, legacy unlock and real
         (await annotationsFile(page, "manuscript")).locks[0]?.anchors.length,
     )
     .toBe(1);
-  await handles.first().click({ force: true });
+  await handles.first().press("Escape");
+  await handles.first().click({ force: true, modifiers: ["ControlOrMeta"] });
   await handles.nth(1).click({ modifiers: ["ControlOrMeta"], force: true });
   await editor(page).locator("h1").click({ button: "right" });
   await expect(
@@ -2365,11 +2327,11 @@ test("MAI-AC01–03: block gestures, subtree delete/undo, legacy unlock and real
   await expect(
     page.getByRole("menuitem", { name: "Unlock blocks (1)", exact: true }),
   ).toBeVisible();
-  await page.keyboard.press("Escape");
-  await handles.nth(1).click({ force: true });
+  await handles.first().press("Escape");
+  await handles.nth(1).click({ force: true, modifiers: ["ControlOrMeta"] });
   await handles.nth(1).press("Delete");
   await expect(editor(page)).toContainText("第一段 保留。");
-  await page.keyboard.press("Escape");
+  await handles.first().press("Escape");
   // Drag through a heading and list items with the real pointer, then scroll before clicking Comment.
   await editor(page)
     .locator("h1")
@@ -2438,13 +2400,10 @@ for (const kind of ["manuscript", "outline"] as const) {
         ? ".outline-surface .markdown-editor-shell"
         : ".document-layout .markdown-editor-shell",
     );
-    const handles = canvas.getByRole("button", {
-      name: "Select block",
-      exact: true,
-    });
+    const handles = canvas.locator(".markdown-block-controls button");
     await expect(target.locator("li")).toHaveCount(4);
     await expect(target.locator("li > p").nth(2)).toHaveText("");
-    await handles.nth(3).click({ force: true });
+    await handles.nth(3).click({ force: true, modifiers: ["ControlOrMeta"] });
     await handles.nth(3).press("Backspace");
     await expect(target.locator("li")).toHaveCount(3);
     await page.keyboard.press("ControlOrMeta+z");
@@ -2453,14 +2412,14 @@ for (const kind of ["manuscript", "outline"] as const) {
     await page.reload();
     if (kind === "outline") await outlineTab(page);
     await expect(target.locator("li")).toHaveCount(4);
-    await handles.nth(1).click({ force: true });
+    await handles.nth(1).click({ force: true, modifiers: ["ControlOrMeta"] });
     await handles.nth(1).press("Delete");
     await expect(target.locator("li")).toHaveText(["Sibling"]);
     await expect(target.locator("h1")).toHaveText("保留标题");
     await expect(target).toContainText("原文尾段。");
     await page.keyboard.press("ControlOrMeta+z");
     await expect(target.locator("li")).toHaveCount(4);
-    await handles.first().click({ force: true });
+    await handles.first().click({ force: true, modifiers: ["ControlOrMeta"] });
     await handles.first().press("Delete");
     await expect(target.locator("h1")).toHaveCount(0);
     await page.keyboard.press("ControlOrMeta+z");
@@ -2542,25 +2501,12 @@ test("WWP-AC01 visible draft actions read locked outlines and preserve composer 
   await expect(
     page.getByRole("region", { name: "Draft preview", exact: true }),
   ).not.toBeVisible();
-  await page
-    .locator(".agent-turn")
-    .getByRole("button", { name: "Draft preview", exact: true })
-    .click();
-  const draft = page.getByRole("region", {
-    name: "Draft preview",
-    exact: true,
-  });
-  await expect(draft).toContainText("Draft from locked outline");
-  await draft
-    .getByRole("button", { name: "Back to manuscript", exact: true })
-    .click();
-  await page
-    .getByRole("button", { name: "Write from outline", exact: true })
-    .click();
-  await expect.poll(() => submitted.length).toBe(2);
-  await expect(draft).toBeVisible();
-  await draft.getByRole("button", { name: "Use Draft", exact: true }).click();
   await expect(editor(page)).toContainText("Draft from locked outline");
+  expect((await savedFile(page)).text).toBe("# Draft from locked outline");
+  await page
+    .getByRole("button", { name: "Open manuscript", exact: true })
+    .click();
+  await expect(editor(page)).toBeVisible();
   await expect(composer).toHaveValue("Unrelated unsent message 中文");
 });
 
@@ -2883,4 +2829,251 @@ test.describe("touch command menus", () => {
     await expect(video).toHaveCount(0);
     await expect(trigger).toBeFocused();
   });
+});
+
+test("WWP-AC09: both documents toggle one full gutter block and unlock individually after Lock all", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await preferences(page, "off");
+  for (const kind of ["manuscript", "outline"] as const) {
+    const path = `/api/v1/markdown-projects/${projectId(page)}/documents/${kind}`;
+    const initial = await (await page.request.get(path)).json();
+    expect(
+      (
+        await page.request.post(path, {
+          data: {
+            revision: initial.revision,
+            text: "# 标题\n\nFirst paragraph\n\nSecond paragraph",
+          },
+        })
+      ).ok(),
+    ).toBe(true);
+    await page.reload();
+    if (kind === "outline") await outlineTab(page);
+    const target = kind === "outline" ? outlineEditor(page) : editor(page);
+    const canvas = target.locator("..").locator("..");
+    const handles = canvas.locator(".markdown-block-controls button");
+    await handles.first().click({ force: true });
+    await expect(target.locator(".markdown-locked-block")).toHaveCount(1);
+    await expect(page.locator(".markdown-block-selection-summary")).toHaveCount(
+      0,
+    );
+    expect((await annotationsFile(page, kind)).locks[0].anchors).toHaveLength(
+      1,
+    );
+    await handles.first().focus();
+    await handles.first().press("Enter");
+    await expect(target.locator(".markdown-locked-block")).toHaveCount(0);
+    await page.locator(".document-menu > summary").click();
+    await page
+      .getByRole("button", { name: "Lock all blocks", exact: true })
+      .click();
+    await expect(target.locator(".markdown-locked-block")).toHaveCount(3);
+    await handles.nth(1).click({ force: true });
+    await expect(target.locator(".markdown-locked-block")).toHaveCount(2);
+    expect(
+      (await annotationsFile(page, kind)).locks.flatMap(
+        (lock: any) => lock.anchors,
+      ),
+    ).toHaveLength(2);
+    await target.locator("p").first().click();
+    await target.press("End");
+    await target.pressSequentially(" editable");
+    await expect(target).toContainText("First paragraph editable");
+    await handles.first().click({ modifiers: ["ControlOrMeta"], force: true });
+    await expect(page.locator(".markdown-block-selection-summary")).toHaveCount(
+      0,
+    );
+    await handles.nth(2).click({ modifiers: ["Shift"], force: true });
+    await expect(
+      page.locator(".markdown-block-selection-summary"),
+    ).toContainText("Selected blocks: 3");
+    await handles.first().press("ArrowDown");
+    await expect(
+      page.getByRole("menuitem", { name: "Unlock blocks (2)", exact: true }),
+    ).toBeVisible();
+    await page.keyboard.press("Escape");
+  }
+});
+
+test("WWP-AC11: Outline comes first and live rendered manuscript statistics retain selection across tabs", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await preferences(page, "off");
+  await importFile(
+    page,
+    Buffer.from(
+      "# Title\n\n你好 **world42** and `label`  \nnext\n\n- Alpha beta\n- 三四",
+    ),
+  );
+  await expect(page.locator(".writing-view-switch button")).toHaveText([
+    "Outline",
+    "Manuscript",
+  ]);
+  const footer = page.locator(".markdown-document-statistics");
+  await expect(footer).toContainText("11 words");
+  await expect(footer).toContainText("3 paragraphs");
+  await selectBlocks(editor(page), "p", 0, 0);
+  await expect(footer).toContainText("6 selected words");
+  await outlineTab(page);
+  await expect(footer).toHaveCount(0);
+  await manuscript(page);
+  await expect(footer).toContainText("6 selected words");
+  await page
+    .getByRole("toolbar", { name: "Selection actions", exact: true })
+    .getByRole("button", { name: "Comment", exact: true })
+    .click();
+  const note = page.getByRole("dialog", {
+    name: "Comments and locks",
+    exact: true,
+  });
+  await note.getByRole("textbox").fill("Annotation words must not count 注释");
+  await note.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(note).toBeHidden();
+  await expect(footer).toContainText("11 words");
+  await expect(footer).toContainText("3 paragraphs");
+  await editor(page).locator("p").first().click();
+  await editor(page).press("End");
+  await editor(page).pressSequentially(" extra");
+  await expect(editor(page)).toBeFocused();
+  await expect(footer).toContainText("12 words");
+  await expect(footer).not.toContainText("selected words");
+});
+
+test("WWP-AC10: replacement confirms before dispatch and switched tabs keep their view after direct save", async ({
+  page,
+}) => {
+  let release!: (text: string) => void;
+  const held = new Promise<string>((resolve) => {
+    release = resolve;
+  });
+  const submitted = await mockWriting(page, () => held);
+  await page.goto("/");
+  await preferences(page, "off");
+  await outlineTab(page);
+  await outlineEditor(page).fill("Saved plan");
+  await manuscript(page);
+  await editor(page).fill("Existing manuscript");
+  await save(page);
+  await expect(page.getByTestId("save-status")).toHaveText("Saved");
+  await openGenerationMenu(page);
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await page
+    .getByRole("button", { name: "Write Draft from Outline", exact: true })
+    .click();
+  await expect(
+    page.locator(".agent-turn[data-generation-status=running]"),
+  ).toHaveCount(0);
+  expect(submitted).toHaveLength(0);
+  expect((await savedFile(page)).text).toBe("Existing manuscript");
+  await generateFromComposer(page, "draft");
+  await expect.poll(() => submitted.length).toBe(1);
+  await outlineTab(page);
+  release("# Replacement\n\nAutomatically saved");
+  await expect(page.locator(".agent-turn").last()).toContainText(
+    "Saved to manuscript.md",
+  );
+  await expect(outlineEditor(page)).toBeVisible();
+  expect((await savedFile(page)).text).toBe(
+    "# Replacement\n\nAutomatically saved",
+  );
+  await page
+    .getByRole("button", { name: "Open manuscript", exact: true })
+    .click();
+  await expect(editor(page)).toContainText("Automatically saved");
+});
+
+test("WWP-AC10: a live manuscript lock rejects automatic replacement and retains the generated result", async ({
+  page,
+}) => {
+  let release!: (text: string) => void;
+  const held = new Promise<string>((resolve) => {
+    release = resolve;
+  });
+  const submitted = await mockWriting(page, () => held);
+  await page.goto("/");
+  await preferences(page, "off");
+  await outlineTab(page);
+  await outlineEditor(page).fill("Outline for generation");
+  await manuscript(page);
+  await editor(page).fill("Original protected manuscript");
+  await save(page);
+  await expect(page.getByTestId("save-status")).toHaveText("Saved");
+  await generateFromComposer(page, "draft");
+  await expect.poll(() => submitted.length).toBe(1);
+  const before = await savedFile(page);
+  const response = await page.request.post(
+    `/api/v1/markdown-projects/${projectId(page)}/documents/manuscript/annotations`,
+    {
+      data: {
+        action: "lockBlocks",
+        revision: before.revision,
+        ranges: [{ start: 0, end: Buffer.byteLength(before.text) }],
+        locked: true,
+      },
+    },
+  );
+  expect(response.ok()).toBe(true);
+  release("# Retained locked draft\n\nGenerated replacement");
+  const preview = page.getByRole("region", {
+    name: "Draft preview",
+    exact: true,
+  });
+  await expect(preview).toContainText("Retained locked draft");
+  expect((await savedFile(page)).text).toBe(before.text);
+  const card = page.locator(".agent-turn").last();
+  await expect(card).not.toContainText("Saved to manuscript.md");
+  await card.getByText("Generated result", { exact: true }).click();
+  await expect(card.locator("pre")).toContainText("Generated replacement");
+});
+
+test("WWP-AC11: footer stays at the right bottom of short and scrolling manuscripts without moving input", async ({
+  page,
+}) => {
+  await page.goto("/");
+  await preferences(page, "off");
+  const main = page.locator(".manuscript-main");
+  const footer = page.locator(".markdown-document-statistics");
+  async function placement() {
+    const pane = (await main.boundingBox())!;
+    const box = (await footer.boundingBox())!;
+    const count = (await footer.locator("span").last().boundingBox())!;
+    expect(Math.abs(box.y + box.height - pane.y - pane.height)).toBeLessThan(2);
+    expect(Math.abs(box.x + box.width - pane.x - pane.width)).toBeLessThan(20);
+    expect(box.x + box.width - count.x - count.width).toBeLessThan(32);
+  }
+  await importFile(page, Buffer.from("# Short\n\nOne paragraph."));
+  await placement();
+  await importFile(
+    page,
+    Buffer.from(
+      "# Long\n\n" +
+        Array.from(
+          { length: 60 },
+          (_, index) => `Paragraph ${index} with editable words.`,
+        ).join("\n\n"),
+    ),
+  );
+  await placement();
+  await main.evaluate((node) => {
+    node.scrollTop = node.scrollHeight / 2;
+  });
+  await placement();
+  await main.evaluate((node) => {
+    node.scrollTop = node.scrollHeight;
+  });
+  await placement();
+  await editor(page).locator("p").last().click();
+  await editor(page).press("End");
+  const scroll = await main.evaluate((node) => node.scrollTop);
+  await editor(page).press("Shift+Home");
+  await expect(footer).toContainText("selected words");
+  expect(
+    Math.abs((await main.evaluate((node) => node.scrollTop)) - scroll),
+  ).toBeLessThan(2);
+  await expect(editor(page)).toBeFocused();
+  await placement();
+  await page.screenshot({ path: "/tmp/wwp-stage1-footer.png" });
 });

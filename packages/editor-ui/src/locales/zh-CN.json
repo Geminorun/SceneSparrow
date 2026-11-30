@@ -875,5 +875,14 @@
   "markdownEditComment": "编辑评论",
   "markdownLocksNeedReview": "锁定锚点待核对",
   "videoOpen": "打开视频",
-  "videoRemotionExport": "Remotion 工程"
+  "videoRemotionExport": "Remotion 工程",
+  "markdownLockBlock": "锁定段落",
+  "markdownUnlockBlock": "解锁段落",
+  "markdownReplaceManuscriptConfirm": "生成草稿并替换当前文稿？",
+  "markdownDraftSaved": "已保存到 manuscript.md",
+  "markdownOpenManuscript": "打开文稿",
+  "markdownDocumentStatistics": "文稿统计",
+  "markdownWordCount": "{count} 字词",
+  "markdownParagraphCount": "{count} 段落",
+  "markdownSelectedWordCount": "已选 {count} 字词"
 }

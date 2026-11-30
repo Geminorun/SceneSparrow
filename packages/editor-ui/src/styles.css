@@ -2662,6 +2662,31 @@ body > .notifications {
   align-items: flex-start;
   justify-content: center;
 }
+.markdown-workspace .manuscript-main:has(> .markdown-document-statistics) {
+  display: flex;
+  flex-direction: column;
+}
+.markdown-workspace
+  .manuscript-main:has(> .markdown-document-statistics)
+  > .document-layout {
+  flex-shrink: 0;
+}
+.markdown-document-statistics {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: flex;
+  justify-content: flex-end;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+  margin-top: auto;
+  gap: 1rem;
+  padding: 0.65rem 1.5rem;
+  color: var(--muted);
+  background: var(--paper);
+  border-top: 1px solid var(--border);
+  font-size: 0.8rem;
+}
 .markdown-block-controls button {
   opacity: 0;
   border: 0;

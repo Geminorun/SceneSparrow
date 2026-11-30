@@ -334,14 +334,8 @@ test("EWA-AC02 live locks reject Apply while keeping the proposal", async ({
   await page
     .locator(".markdown-editor-shell")
     .filter({ has: visual(page) })
-    .getByRole("button", { name: "Select block", exact: true })
+    .getByRole("button", { name: "Lock block", exact: true })
     .first()
-    .click();
-  await page
-    .getByRole("button", { name: "Block actions", exact: true })
-    .click();
-  await page
-    .getByRole("menuitem", { name: "Lock blocks (1)", exact: true })
     .click();
   await expect(page.locator(".markdown-lock-marker")).toHaveCount(1);
   await openReview(page);

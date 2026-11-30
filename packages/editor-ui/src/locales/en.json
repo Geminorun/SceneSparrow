@@ -875,5 +875,14 @@
   "markdownEditComment": "Edit comment",
   "markdownLocksNeedReview": "Locks need review",
   "videoOpen": "Open video",
-  "videoRemotionExport": "Remotion project"
+  "videoRemotionExport": "Remotion project",
+  "markdownLockBlock": "Lock block",
+  "markdownUnlockBlock": "Unlock block",
+  "markdownReplaceManuscriptConfirm": "Replace the current manuscript with a generated draft?",
+  "markdownDraftSaved": "Saved to manuscript.md",
+  "markdownOpenManuscript": "Open manuscript",
+  "markdownDocumentStatistics": "Manuscript statistics",
+  "markdownWordCount": "{count} words",
+  "markdownParagraphCount": "{count} paragraphs",
+  "markdownSelectedWordCount": "{count} selected words"
 }

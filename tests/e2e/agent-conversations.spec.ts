@@ -1065,12 +1065,9 @@ test("WWP-AC01 explicit drafting commands share generation while questions stay 
   await page.locator("#markdown-outline-editor").fill("# Plan\n\n- Opening");
   await composer(page).fill("嗯，那么根据大纲生成文稿吧。");
   await page.getByRole("button", { name: "Send", exact: true }).click();
-  const draft = page.getByRole("region", {
-    name: "Draft preview",
-    exact: true,
-  });
-  await expect(draft).toContainText("Generated draft 中文");
-  await page.screenshot({ path: "/tmp/wwp-draft-canvas-1280.png" });
+  await expect(page.locator("#markdown-editor")).toContainText(
+    "Generated draft 中文",
+  );
   expect(state.submitted).toHaveLength(0);
   let owner = [...state.sessions.values()][0]!;
   expect(owner.generations).toHaveLength(1);
@@ -1085,15 +1082,17 @@ test("WWP-AC01 explicit drafting commands share generation while questions stay 
       .locator(".writing-view-switch")
       .getByRole("button", { name: "Draft preview", exact: true }),
   ).toHaveCount(0);
-  await draft
-    .getByRole("button", { name: "Back to manuscript", exact: true })
+  await page
+    .locator(".writing-view-switch")
+    .getByRole("button", { name: "Outline", exact: true })
     .click();
-  await expect(page.locator("#markdown-editor")).toHaveText("");
   await page
     .locator(".agent-turn")
-    .getByRole("button", { name: "Draft preview", exact: true })
+    .getByRole("button", { name: "Open manuscript", exact: true })
     .click();
-  await expect(draft).toContainText("Generated draft 中文");
+  await expect(page.locator("#markdown-editor")).toContainText(
+    "Generated draft 中文",
+  );
   await send(page, "如何根据大纲生成文稿？");
   await expect.poll(() => state.submitted.length).toBe(1);
   await send(
@@ -1101,6 +1100,7 @@ test("WWP-AC01 explicit drafting commands share generation while questions stay 
     "The phrase “根据大纲生成文稿” appears in the instructions.",
   );
   await expect.poll(() => state.submitted.length).toBe(2);
+  page.once("dialog", (dialog) => dialog.accept());
   await send(page, "Please generate a manuscript from the outline.");
   await expect
     .poll(() => [...state.sessions.values()][0]!.generations.length)

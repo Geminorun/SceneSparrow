@@ -63,6 +63,7 @@ export function MarkdownEditor({
     range: { start: number; end: number },
     source: string,
     explicit: boolean,
+    text?: string,
   ) => void;
   scope?: string;
   autofocus?: boolean;
@@ -415,7 +416,13 @@ export function MarkdownEditor({
       }
       capturedText.current =
         !empty && range.end > range.start ? { source, from, to, range } : null;
-      callbacks.current.selection(chosen, range, source, !empty);
+      callbacks.current.selection(
+        chosen,
+        range,
+        source,
+        !empty,
+        empty ? "" : editor.state.doc.textBetween(from, to, "\n", "\n"),
+      );
     } else {
       capturedText.current = null;
       callbacks.current.selection([], { start: 0, end: 0 }, source, !empty);
@@ -874,20 +881,34 @@ export function MarkdownEditor({
             style={{ top: block.top, height: block.height }}
           >
             <button
-              aria-label={t.markdownSelectBlock}
-              title={`${t.markdownSelectBlock}${block.locked ? ` · ${t.markdownLocked}` : ""}: ${block.quote}`}
+              aria-label={
+                block.locked ? t.markdownUnlockBlock : t.markdownLockBlock
+              }
+              title={`${block.locked ? t.markdownUnlockBlock : t.markdownLockBlock}: ${block.quote}`}
               className={block.locked ? "markdown-lock-marker" : undefined}
               onMouseDown={(event) => event.preventDefault()}
-              aria-pressed={
-                blockSelection?.indices.includes(block.index) ?? false
-              }
-              onClick={(event) =>
-                pickBlock(
-                  block.index,
-                  event.shiftKey,
-                  event.ctrlKey || event.metaKey,
-                )
-              }
+              aria-pressed={block.locked}
+              onClick={(event) => {
+                if (event.shiftKey || event.ctrlKey || event.metaKey)
+                  pickBlock(
+                    block.index,
+                    event.shiftKey,
+                    event.ctrlKey || event.metaKey,
+                  );
+                else {
+                  chooseBlocks(null);
+                  lock(
+                    [
+                      {
+                        start: utf8Offset(block.source, block.range.start),
+                        end: utf8Offset(block.source, block.range.end),
+                      },
+                    ],
+                    block.source,
+                    !block.locked,
+                  );
+                }
+              }}
               onKeyDown={(event) => {
                 if (
                   event.key === "ArrowDown" ||
@@ -908,7 +929,7 @@ export function MarkdownEditor({
                 }
               }}
             >
-              <WorkspaceIcon name={block.locked ? "lock" : "menu"} />
+              <WorkspaceIcon name={block.locked ? "lock" : "unlock"} />
             </button>
           </div>
         ))}
@@ -917,7 +938,7 @@ export function MarkdownEditor({
           ? t.markdownBlocksDeleted.replace("{count}", String(deletedCount))
           : ""}
       </span>
-      {blockSelection && (
+      {blockSelection && blockSelection.indices.length > 1 && (
         <div className="markdown-block-selection-summary" role="status">
           {t.markdownBlocksSelected.replace(
             "{count}",

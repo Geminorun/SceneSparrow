@@ -6,6 +6,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { flushSync } from "react-dom";
+import { fromMarkdown } from "mdast-util-from-markdown";
 import type {
   MarkdownExchangeDocument,
   MarkdownProject,
@@ -105,6 +106,35 @@ function sourceOffsets(text: string) {
   return offsets;
 }
 const lastProjectKey = "scenesparrow.markdown-project";
+function words(text: string) {
+  return (
+    (text.match(/\p{Script=Han}/gu)?.length ?? 0) +
+    (text
+      .replace(/\p{Script=Han}/gu, " ")
+      .match(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu)?.length ?? 0)
+  );
+}
+function documentStatistics(source: string) {
+  const root = fromMarkdown(source);
+  let paragraphs = 0;
+  function text(node: typeof root | (typeof root.children)[number]): string {
+    if (node.type === "paragraph") paragraphs++;
+    if (node.type === "break") return "\n";
+    if ("children" in node)
+      return node.children
+        .map(text)
+        .join(
+          ["paragraph", "heading", "strong", "emphasis", "link"].includes(
+            node.type,
+          )
+            ? ""
+            : "\n",
+        );
+    return "value" in node ? node.value : "";
+  }
+  const visible = text(root);
+  return { words: words(visible), paragraphs };
+}
 export function MarkdownWorkspace({
   platformClient,
 }: {
@@ -147,6 +177,7 @@ export function MarkdownWorkspace({
         range: MarkdownRange;
         source: string;
         explicit: boolean;
+        text?: string;
       } | null
     >
   >({ manuscript: null, outline: null });
@@ -222,6 +253,7 @@ export function MarkdownWorkspace({
   const settingsBackdrop = useDialogBackdrop(() => settings.current?.close());
   const [draft, setDraft] = useState<WritingDraft | null>(null);
   const draftRef = useRef<WritingDraft | null>(null);
+  const savedGenerations = useRef(new Set<string>());
   const [exchange, setExchange] = useState<ExchangeCandidate | null>(null);
   const exchangeRef = useRef<ExchangeCandidate | null>(null);
   const [separateProject, setSeparateProject] = useState<string | null>(null);
@@ -273,6 +305,7 @@ export function MarkdownWorkspace({
             },
           );
     draftRef.current = null;
+    savedGenerations.current.clear();
     setDraft(null);
     exchangeRef.current = null;
     setExchange(null);
@@ -487,13 +520,13 @@ export function MarkdownWorkspace({
       setView("outline");
     });
   }
-  async function useDraft() {
+  async function useDraft(originView = "draft") {
     const candidate = draftRef.current;
-    if (!candidate || applyingRef.current) return;
+    if (!candidate || applyingRef.current) return false;
     applyingRef.current = true;
     setApplying(true);
     try {
-      await composition.run("use-draft", async () => {
+      const saved = await composition.run("use-draft", async () => {
         assertDraft(candidate);
         const pending = buffer.current?.pending;
         if (pending) await pending;
@@ -505,21 +538,44 @@ export function MarkdownWorkspace({
         if (draftRef.current === candidate) {
           draftRef.current = null;
           setDraft(null);
-          setView("manuscript");
+          if (viewRef.current === originView) setView("manuscript");
         }
+        return true;
       });
+      return saved === true;
     } catch (failure) {
       if (failure instanceof ApiError && failure.code === "MARKDOWN_CONFLICT") {
         candidate.conflict = true;
         redraw();
       }
-      notice.report(failure);
+      if (buffer.current === candidate.capture.session) {
+        notice.report(failure);
+        if (viewRef.current === originView) setView("draft");
+      }
+      return false;
     } finally {
       applyingRef.current = false;
       setApplying(false);
     }
   }
   const current = buffer.current;
+  const statistics = useMemo(
+    () => documentStatistics(current?.text ?? ""),
+    [current?.text],
+  );
+  const manuscriptSelection = selections.manuscript;
+  const selectedWords =
+    manuscriptSelection?.explicit &&
+    manuscriptSelection.source === current?.text
+      ? manuscriptSelection.text !== undefined
+        ? words(manuscriptSelection.text)
+        : documentStatistics(
+            current.text.slice(
+              utf16Offset(current.text, manuscriptSelection.range.start),
+              utf16Offset(current.text, manuscriptSelection.range.end),
+            ),
+          ).words
+      : 0;
   const projection = useMemo(
     () => (current ? projectSource(current.text) : null),
     [current?.project.projectId, current?.editorSession],
@@ -1078,11 +1134,16 @@ export function MarkdownWorkspace({
     return capture();
   }
   async function openGeneration(entry: AgentGeneration) {
+    if (generationSaved(entry)) {
+      setView("manuscript");
+      return;
+    }
     const context = capture();
     if (
       context.revision !== entry.revision ||
       (entry.kind === "draft" &&
-        context.outline?.revision !== entry.outlineRevision)
+        (context.text !== buffer.current?.project.text ||
+          context.outline?.revision !== entry.outlineRevision))
     )
       throw new ApiError("MARKDOWN_DRAFT_CONFLICT");
     if (
@@ -1100,6 +1161,16 @@ export function MarkdownWorkspace({
       setView("draft");
     }
   }
+  function generationSaved(entry: AgentGeneration) {
+    const current = buffer.current;
+    // shortcut: reload recognizes only the current saved text; persist outcomes if older save status is needed.
+    return (
+      entry.kind === "draft" &&
+      !!current &&
+      (savedGenerations.current.has(entry.id) ||
+        (entry.status === "completed" && current.project.text === entry.text))
+    );
+  }
   async function generateInConversation(
     kind: "outline" | "draft",
     brief: string,
@@ -1108,9 +1179,14 @@ export function MarkdownWorkspace({
     const originView = view;
     const context = await prepareWriting(kind);
     if (
-      kind === "outline" &&
-      context.outline?.text.trim() &&
-      !window.confirm(t.markdownReplaceOutlineConfirm)
+      (kind === "outline"
+        ? context.outline?.text.trim()
+        : context.text.trim()) &&
+      !window.confirm(
+        kind === "outline"
+          ? t.markdownReplaceOutlineConfirm
+          : t.markdownReplaceManuscriptConfirm,
+      )
     )
       return false;
     const conversationId = await conversation();
@@ -1145,7 +1221,8 @@ export function MarkdownWorkspace({
     else {
       draftRef.current = candidate;
       setDraft(candidate);
-      if (viewRef.current === originView) setView("draft");
+      if ((await useDraft(originView)) && buffer.current === context.session)
+        savedGenerations.current.add(result.actionId);
     }
     return true;
   }
@@ -1931,6 +2008,7 @@ export function MarkdownWorkspace({
                           draftAction={draftAction}
                           generationBusy={setWritingBusy}
                           openGeneration={openGeneration}
+                          generationSaved={generationSaved}
                         />
                       </section>
                     </>
@@ -1944,18 +2022,18 @@ export function MarkdownWorkspace({
                     aria-label={t.writingView}
                   >
                     <button
-                      aria-pressed={view === "manuscript" || view === "draft"}
-                      onMouseDown={(event) => event.preventDefault()}
-                      onClick={() => setView("manuscript")}
-                    >
-                      {t.manuscript}
-                    </button>
-                    <button
                       aria-pressed={view === "outline"}
                       onMouseDown={(event) => event.preventDefault()}
                       onClick={() => setView("outline")}
                     >
                       {t.writingOutline}
+                    </button>
+                    <button
+                      aria-pressed={view === "manuscript" || view === "draft"}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => setView("manuscript")}
+                    >
+                      {t.manuscript}
                     </button>
                     {exchange && (
                       <button
@@ -2147,12 +2225,18 @@ export function MarkdownWorkspace({
                             annotationsRef.current.outline,
                           )
                         }
-                        selection={(ranges, range, source, explicit) =>
+                        selection={(ranges, range, source, explicit, text) =>
                           setSelections((current) => ({
                             ...current,
                             outline:
                               ranges.length || explicit
-                                ? { ranges, range, source, explicit }
+                                ? {
+                                    ranges,
+                                    range,
+                                    source,
+                                    explicit,
+                                    ...(text !== undefined ? { text } : {}),
+                                  }
                                 : null,
                           }))
                         }
@@ -2225,12 +2309,18 @@ export function MarkdownWorkspace({
                             annotationsRef.current.manuscript,
                           )
                         }
-                        selection={(ranges, range, source, explicit) =>
+                        selection={(ranges, range, source, explicit, text) =>
                           setSelections((current) => ({
                             ...current,
                             manuscript:
                               ranges.length || explicit
-                                ? { ranges, range, source, explicit }
+                                ? {
+                                    ranges,
+                                    range,
+                                    source,
+                                    explicit,
+                                    ...(text !== undefined ? { text } : {}),
+                                  }
                                 : null,
                           }))
                         }
@@ -2275,6 +2365,33 @@ export function MarkdownWorkspace({
                       </div>
                     ))}
                 </div>
+                {view === "manuscript" && (
+                  <footer
+                    className="markdown-document-statistics"
+                    aria-label={t.markdownDocumentStatistics}
+                  >
+                    <span>
+                      {t.markdownWordCount.replace(
+                        "{count}",
+                        String(statistics.words),
+                      )}
+                    </span>
+                    <span>
+                      {t.markdownParagraphCount.replace(
+                        "{count}",
+                        String(statistics.paragraphs),
+                      )}
+                    </span>
+                    {!!manuscriptSelection?.explicit && (
+                      <span>
+                        {t.markdownSelectedWordCount.replace(
+                          "{count}",
+                          String(selectedWords),
+                        )}
+                      </span>
+                    )}
+                  </footer>
+                )}
                 {current && exchange && (
                   <section
                     className="markdown-draft markdown-exchange"
