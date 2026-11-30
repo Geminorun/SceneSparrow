@@ -33,6 +33,7 @@ export function MarkdownReview({
   kind,
   annotations,
   selection,
+  question = false,
   composition,
   prepare,
   validate,
@@ -44,6 +45,7 @@ export function MarkdownReview({
   t: typeof en;
   kind: MarkdownDocumentKind;
   annotations: MarkdownAnnotations;
+  question?: boolean;
   selection: {
     ranges: MarkdownRange[];
     range: MarkdownRange;
@@ -120,6 +122,7 @@ export function MarkdownReview({
         comment
           ? {
               action: "comment",
+              ...(question ? { question: true } : {}),
               revision: captured.revision,
               range: selected.range,
               text: input,
@@ -218,11 +221,11 @@ export function MarkdownReview({
           }
           onClick={() => add(true)}
         >
-          {t.markdownAddComment}
+          {question ? t.agentSaveQuestion : t.markdownAddComment}
         </button>
       </div>
       <label>
-        {t.markdownCommentText}
+        {question ? t.agentQuestion : t.markdownCommentText}
         <textarea
           id="markdown-comment-composer"
           value={text}
@@ -362,12 +365,14 @@ export function MarkdownReview({
               >
                 {t.markdownRepositionComment}
               </button>
-              <button
-                disabled={busy || comment.anchor.resolvedStart === null}
-                onClick={() => generate(comment)}
-              >
-                {t.markdownReviseComment}
-              </button>
+              {!comment.question && (
+                <button
+                  disabled={busy || comment.anchor.resolvedStart === null}
+                  onClick={() => generate(comment)}
+                >
+                  {t.markdownReviseComment}
+                </button>
+              )}
             </>
           )}
         </article>

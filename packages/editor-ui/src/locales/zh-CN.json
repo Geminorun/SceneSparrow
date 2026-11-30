@@ -885,5 +885,9 @@
   "markdownDocumentStatistics": "文稿统计",
   "markdownWordCount": "{count} 字词",
   "markdownParagraphCount": "{count} 段落",
-  "markdownSelectedWordCount": "已选 {count} 字词"
+  "markdownSelectedWordCount": "已选 {count} 字词",
+  "agentQuestion": "问题",
+  "agentSaveQuestion": "保存问题",
+  "agentPendingQuestions": "{count} 个待回答问题",
+  "agentReviseNotes": "请根据文档中待处理的修改批注修改文档。"
 }

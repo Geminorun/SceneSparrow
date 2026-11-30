@@ -12,6 +12,8 @@ import type {
   AgentSession,
   AgentSelection,
   AgentTurnStatus,
+  MarkdownComment,
+  AgentTurn,
 } from "@scenesparrow/contracts";
 import type { ExternalWritingClient } from "@scenesparrow/platform-client";
 import { ApiError, validateExternalLink } from "@scenesparrow/platform-client";
@@ -67,9 +69,11 @@ export function AgentConversation({
   t,
   active,
   documentLabel,
-  quote,
   pendingComments,
-  clearSelection,
+  pendingQuestions = 0,
+  captureQuestions,
+  settleQuestion,
+  refreshQuestions,
   composition,
   prepareIntent,
   validate,
@@ -88,9 +92,17 @@ export function AgentConversation({
   t: typeof en;
   active: boolean;
   documentLabel: string;
-  quote: string | null;
   pendingComments: number;
-  clearSelection?: (() => void) | undefined;
+  pendingQuestions?: number;
+  refreshQuestions?: (
+    capture: AgentCapture,
+    questions: MarkdownComment[],
+  ) => Promise<MarkdownComment[]>;
+  captureQuestions?: (capture?: AgentCapture) => MarkdownComment[];
+  settleQuestion?: (
+    capture: AgentCapture,
+    question: MarkdownComment,
+  ) => Promise<void>;
   composition: CompositionActions;
   prepareIntent: () => () => Promise<AgentCapture>;
   validate: (capture: AgentCapture) => void;
@@ -219,9 +231,16 @@ export function AgentConversation({
     currentTurn.current = null;
     running.current = false;
   }
-  async function watch(owner: AgentSession, turn: Turn, identity: number) {
+  async function watch(
+    owner: AgentSession,
+    turn: Turn,
+    identity: number,
+    owned = false,
+  ) {
     if (!client || !turn.id) return;
     const controller = new AbortController();
+    let settled: AgentTurn | undefined;
+    let terminal = false;
     stream.current = controller;
     currentTurn.current = turn;
     running.current = true;
@@ -246,6 +265,7 @@ export function AgentConversation({
           else if (event.type === "progress") turn.progress = event.text;
           else if (event.type === "proposal") turn.proposal = event.proposal;
           else {
+            terminal = true;
             turn.reply = event.reply;
             turn.status = event.status;
             turn.progress = "";
@@ -281,10 +301,8 @@ export function AgentConversation({
           generation.current === identity &&
           !controller.signal.aborted
         ) {
-          const context = saved?.turns.find(
-            (item) => item.id === turn.id,
-          )?.context;
-          if (context) turn.context = context;
+          settled = saved?.turns.find((item) => item.id === turn.id);
+          if (settled) turn.context = settled.context;
           redraw();
         }
       }
@@ -303,12 +321,15 @@ export function AgentConversation({
       }
     } finally {
       if (mounted.current && generation.current === identity) {
-        running.current = false;
-        setBusy(false);
+        if (!owned) {
+          running.current = false;
+          setBusy(false);
+        }
         stream.current = null;
         void refreshHistory().catch(notice.report);
       }
     }
+    return settled ?? (terminal && !turn.context?.research ? null : undefined);
   }
   async function load(id: string, preserveChoice = false) {
     if (!client) return;
@@ -436,13 +457,16 @@ export function AgentConversation({
         !composition.composing &&
         !requestsDraft(retry?.instruction ?? textRef.current)) ||
       (!composition.composing &&
-        !(retry?.instruction ?? textRef.current).trim())
+        !(retry?.instruction ?? textRef.current).trim() &&
+        !pendingQuestions &&
+        !pendingComments)
     )
       return;
     running.current = true;
     setBusy(true);
     const identity = generation.current,
-      prepareContext = prepareIntent();
+      prepareContext = prepareIntent(),
+      questionSnapshot = retry ? [] : (captureQuestions?.() ?? []);
     const intent = {
       key: `agent:send:${crypto.randomUUID()}`,
       dispatched: false,
@@ -459,76 +483,246 @@ export function AgentConversation({
         intent.key,
         async () => {
           if (!valid()) return;
-          const instruction = retry?.instruction ?? textRef.current;
-          if (!instruction.trim()) return;
-          if (!retry && requestsDraft(instruction)) {
+          const input = retry?.instruction ?? textRef.current;
+          if (!retry && requestsDraft(input)) {
             await runGeneration("draft", undefined, true);
             return;
           }
           if (!engine?.available || !model) return;
           const epoch = draftEpoch.current;
-          turn = {
-            instruction,
-            createdAt: Date.now(),
-            reply: "",
-            progress: "",
-            status: "running",
-          };
-          setTurns((current) => [...current, turn!]);
-          currentTurn.current = turn;
+          let preflight: Turn | undefined;
+          if (retry || !questionSnapshot.length) {
+            turn = preflight = {
+              instruction: input || t.agentReviseNotes,
+              createdAt: Date.now(),
+              reply: "",
+              progress: "",
+              status: "running",
+            };
+            const pending = turn;
+            setTurns((items) => [...items, pending]);
+            currentTurn.current = pending;
+          }
           const capture =
             retry?.capture ??
             (retry?.context
               ? restoreCapture(retry.context)
               : await prepareContext());
           if (!valid()) return;
-          turn.capture = capture;
-          const capturedAttachment = await agentAttachment(capture);
+          const baseAttachment = await agentAttachment(capture);
           if (
             retry?.attachment &&
-            retry.attachment.sourceDigest !== capturedAttachment.sourceDigest
+            retry.attachment.sourceDigest !== baseAttachment.sourceDigest
           )
             throw new ApiError("AGENT_CONTEXT_STALE");
-          const attachment = retry?.attachment ?? capturedAttachment;
-          if (capture.selection && !retry?.attachment)
-            attachment.research = true;
-          turn.attachment = attachment;
+          const questions =
+            questionSnapshot.length && refreshQuestions
+              ? await refreshQuestions(capture, questionSnapshot)
+              : questionSnapshot;
           if (!valid()) return;
-          validate(capture);
-          const conversation = await owner(identity);
-          if (!valid()) return;
-          validate(capture);
-          turn.sessionId = conversation.id;
-          intent.dispatched = true;
-          const accepted = await client.send(projectId, conversation.id, {
-            requestId: crypto.randomUUID(),
-            instruction,
-            attachment,
-            engineId: engine.id,
-            modelId: model.id,
-            ...(client.requestDetails &&
-            applicationPreferences.getSnapshot().agentRequestCapture
-              ? { captureRequest: true }
-              : {}),
-          });
-          if (!valid()) return;
-          turn.id = accepted.id;
-          turn.createdAt = accepted.createdAt;
-          turn.context = accepted.context;
-          turn.attachment = accepted.attachment;
-          setTitle(conversation.title || instruction.slice(0, 60));
-          if (draftEpoch.current === epoch && retry === undefined) {
-            textRef.current = "";
-            setText("");
+          // Find persisted receipts before retrying an open question: a lost
+          // answer/annotation acknowledgement must never create another paid turn.
+          const previous: AgentTurn[] = [];
+          if (questions.length) {
+            const history = await client.history?.(projectId);
+            if (!history) throw new ApiError("AGENT_STREAM_INTERRUPTED");
+            for (const item of history.conversations) {
+              if (
+                !item.questionIds?.some((id) =>
+                  questions.some((q) => q.id === id),
+                )
+              )
+                continue;
+              const saved = await client.read(projectId, item.id);
+              if (!valid()) return;
+              previous.push(...saved.turns);
+            }
           }
-          await watch(conversation, turn, identity);
+          const tasks: {
+            instruction: string;
+            attachment: AgentAttachment;
+            question?: MarkdownComment;
+          }[] = [];
+          for (const question of questions) {
+            const {
+              resolvedStart: start,
+              resolvedEnd: end,
+              quote,
+            } = question.anchor;
+            if (start === null || end === null) continue;
+            const delivered = previous.find(
+              (t) =>
+                t.attachment?.questionId === question.id &&
+                t.instruction === question.text &&
+                t.attachment.selection?.quote === quote &&
+                t.status === "completed",
+            );
+            if (delivered) {
+              if (
+                delivered.attachment.sourceDigest !==
+                  baseAttachment.sourceDigest ||
+                delivered.attachment.revision !== capture.revision ||
+                delivered.attachment.selection?.range.start !== start ||
+                delivered.attachment.selection?.range.end !== end
+              ) {
+                notice.report("AGENT_CONTEXT_STALE");
+                continue;
+              }
+              try {
+                await settleQuestion?.(capture, question);
+              } catch (failure) {
+                notice.report(failure);
+              }
+              if (!valid()) return;
+              continue;
+            }
+            if (
+              previous.some(
+                (t) =>
+                  t.attachment?.questionId === question.id &&
+                  t.status === "running",
+              )
+            )
+              throw new ApiError("AGENT_STREAM_INTERRUPTED");
+            tasks.push({
+              instruction: question.text,
+              question,
+              attachment: {
+                ...baseAttachment,
+                questionId: question.id,
+                research: true,
+                buffer: null,
+                selection: { range: { start, end }, quote },
+              },
+            });
+          }
+          if (retry || pendingComments || input.trim()) {
+            const attachment = retry?.attachment ?? baseAttachment;
+            if (capture.selection && !retry?.attachment)
+              attachment.research = true;
+            const instruction = input.trim()
+              ? input
+              : pendingComments
+                ? t.agentReviseNotes
+                : "";
+            if (instruction) {
+              if (pendingComments && !retry)
+                tasks.unshift({ instruction, attachment });
+              else tasks.push({ instruction, attachment });
+            }
+          }
+          for (const task of tasks) {
+            if (!valid()) return;
+            validate(capture);
+            const pending = preflight;
+            preflight = undefined;
+            turn = pending ?? {
+              instruction: task.instruction,
+              createdAt: Date.now(),
+              reply: "",
+              progress: "",
+              status: "running",
+              capture,
+              attachment: task.attachment,
+            };
+            const current = turn;
+            Object.assign(current, { capture, attachment: task.attachment });
+            if (!pending) setTurns((items) => [...items, current]);
+            currentTurn.current = current;
+            const conversation = await owner(identity);
+            if (!valid()) return;
+            validate(capture);
+            current.sessionId = conversation.id;
+            const requestId = crypto.randomUUID();
+            intent.dispatched = true;
+            let accepted: AgentTurn;
+            try {
+              accepted = await client.send(projectId, conversation.id, {
+                requestId,
+                instruction: task.instruction,
+                attachment: task.attachment,
+                engineId: engine.id,
+                modelId: model.id,
+                ...(client.requestDetails &&
+                applicationPreferences.getSnapshot().agentRequestCapture
+                  ? { captureRequest: true }
+                  : {}),
+              });
+            } catch (failure) {
+              const saved = await client.read(projectId, conversation.id);
+              const recovered = saved.turns.find(
+                (t) => t.requestId === requestId,
+              );
+              if (!recovered) throw failure;
+              accepted = recovered;
+            }
+            if (!valid()) return;
+            Object.assign(current, {
+              id: accepted.id,
+              createdAt: accepted.createdAt,
+              context: accepted.context,
+              attachment: accepted.attachment,
+              status: accepted.status,
+              reply: accepted.reply,
+              proposal: accepted.proposal ?? undefined,
+            });
+            setTitle(conversation.title || task.instruction.slice(0, 60));
+            if (
+              !task.question &&
+              draftEpoch.current === epoch &&
+              retry === undefined
+            ) {
+              textRef.current = "";
+              setText("");
+            }
+            const settled =
+              current.status === "running"
+                ? await watch(conversation, current, identity, true)
+                : accepted;
+            if (!valid()) return;
+            // Research readback is durable before closing its unchanged question.
+            if (settled === undefined || settled?.status === "running")
+              throw new ApiError("AGENT_STREAM_INTERRUPTED");
+            if (settled) {
+              Object.assign(current, {
+                status: settled.status,
+                reply: settled.reply,
+                context: settled.context,
+                error: settled.errorCode ?? undefined,
+              });
+              redraw();
+            }
+            const question =
+              task.question ??
+              (retry?.attachment?.questionId
+                ? captureQuestions?.(capture).find(
+                    (q) =>
+                      q.id === retry.attachment!.questionId &&
+                      q.text === task.instruction &&
+                      q.anchor.quote === task.attachment.selection?.quote &&
+                      q.anchor.resolvedStart ===
+                        task.attachment.selection?.range.start &&
+                      q.anchor.resolvedEnd ===
+                        task.attachment.selection?.range.end,
+                  )
+                : undefined);
+            if (question && settled?.status === "completed") {
+              try {
+                await settleQuestion?.(capture, question);
+              } catch (failure) {
+                notice.report(failure);
+              }
+            }
+            if (!valid()) return;
+            if (current.status === "cancelled") return;
+          }
         },
         valid,
       );
     } catch (failure) {
       if (valid()) {
         if (turn) {
-          turn.status = "failed";
+          if (turn.status === "running") turn.status = "failed";
           turn.error = failure;
           delete turn.proposal;
           redraw();
@@ -1018,6 +1212,20 @@ export function AgentConversation({
                 {turn.context?.research && (
                   <blockquote className="agent-research-quote">
                     {turn.context.selection?.quote}
+                    {jump && turn.context.selection && (
+                      <button
+                        className="quiet-button"
+                        onClick={() => {
+                          try {
+                            jump(turn.context!, turn.context!.selection!);
+                          } catch (failure) {
+                            notice.report(failure);
+                          }
+                        }}
+                      >
+                        {t.markdownGoToComment}
+                      </button>
+                    )}
                   </blockquote>
                 )}
                 <div className="agent-reply">
@@ -1084,45 +1292,47 @@ export function AgentConversation({
                           : turn.progress || t[`agentStatus_${turn.status}`]}
                   </p>
                 )}
-                {turn.proposal && turn.status === "completed" && (
-                  <section
-                    className="agent-proposal"
-                    aria-label={t.agentProposal}
-                  >
-                    <p className="agent-batch-summary">
-                      {turn.proposal.batch
-                        ? t.agentBatchSummary
-                            .replace(
-                              "{changes}",
-                              String(turn.proposal.batch.changes.length),
-                            )
-                            .replace(
-                              "{unresolved}",
-                              String(
-                                turn.proposal.batch.unresolved.reduce(
-                                  (n, item) => n + item.commentIds.length,
-                                  0,
+                {turn.proposal &&
+                  !turn.context?.research &&
+                  turn.status === "completed" && (
+                    <section
+                      className="agent-proposal"
+                      aria-label={t.agentProposal}
+                    >
+                      <p className="agent-batch-summary">
+                        {turn.proposal.batch
+                          ? t.agentBatchSummary
+                              .replace(
+                                "{changes}",
+                                String(turn.proposal.batch.changes.length),
+                              )
+                              .replace(
+                                "{unresolved}",
+                                String(
+                                  turn.proposal.batch.unresolved.reduce(
+                                    (n, item) => n + item.commentIds.length,
+                                    0,
+                                  ),
                                 ),
-                              ),
-                            )
-                        : t.agentProposal}
-                    </p>
-                    {turn.outcome ? (
-                      proposalControls(turn)
-                    ) : (
-                      <button
-                        className="quiet-button agent-review-link"
-                        onClick={(event) => {
-                          reviewTrigger.current = event.currentTarget;
-                          setChangeIndex(0);
-                          setReviewTurn(turn);
-                        }}
-                      >
-                        {t.agentReviewChanges}
-                      </button>
-                    )}
-                  </section>
-                )}
+                              )
+                          : t.agentProposal}
+                      </p>
+                      {turn.outcome ? (
+                        proposalControls(turn)
+                      ) : (
+                        <button
+                          className="quiet-button agent-review-link"
+                          onClick={(event) => {
+                            reviewTrigger.current = event.currentTarget;
+                            setChangeIndex(0);
+                            setReviewTurn(turn);
+                          }}
+                        >
+                          {t.agentReviewChanges}
+                        </button>
+                      )}
+                    </section>
+                  )}
                 {(["failed", "cancelled"].includes(turn.status) ||
                   (turn.status === "completed" &&
                     turn.context?.research &&
@@ -1222,22 +1432,13 @@ export function AgentConversation({
       <div className="agent-composer">
         <div className="agent-context-chip">
           <span className="agent-document-context" title={documentLabel}>
-            {documentLabel}
-            {quote == null && <> · {t.agentDocumentContext}</>}
+            {documentLabel}· {t.agentDocumentContext}
           </span>
-          {quote != null && (
-            <span className="agent-quote-context" title={quote}>
-              <span>
-                {t.agentSelectionContext}: {quote}
-              </span>
-              {clearSelection && (
-                <button
-                  className="quiet-button"
-                  aria-label={t.agentRemoveQuote}
-                  onClick={clearSelection}
-                >
-                  ×
-                </button>
+          {pendingQuestions > 0 && (
+            <span className="agent-pending-comments">
+              {t.agentPendingQuestions.replace(
+                "{count}",
+                String(pendingQuestions),
               )}
             </span>
           )}
@@ -1354,7 +1555,7 @@ export function AgentConversation({
           ) : (
             <button
               disabled={
-                !text.trim() ||
+                (!text.trim() && !pendingQuestions && !pendingComments) ||
                 ((!engine?.available || !model) && !requestsDraft(text))
               }
               onClick={() => void send()}

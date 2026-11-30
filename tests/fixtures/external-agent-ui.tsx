@@ -24,7 +24,6 @@ const fixture = {
   release: null as (() => void) | null,
   hold: false,
   available: true,
-  explicitSelection: false,
   holdSend: false,
   releaseSend: null as (() => void) | null,
   holdApply: false,
@@ -98,13 +97,29 @@ const agent: ExternalWritingClient = {
     sessions.delete(id);
   },
   async send(projectId, id, input) {
-    // Existing editing tests explicitly exercise the protected selection API.
-    if (fixture.explicitSelection)
-      input = {
-        ...input,
-        attachment: { ...input.attachment, research: false },
-      };
-    fixture.calls.push({ type: "send", body: input });
+    const annotations = await client.markdownProjects!.annotations(
+      projectId,
+      input.attachment.kind,
+    );
+    const comments = annotations.comments.filter(
+      (c) => c.status === "open" && !c.question,
+    );
+    const scopes = comments
+      .filter(
+        (c) => c.anchor.resolvedStart !== null && c.anchor.resolvedEnd !== null,
+      )
+      .map((c) => ({
+        id: c.id,
+        commentIds: [c.id],
+        selection: {
+          range: { start: c.anchor.resolvedStart!, end: c.anchor.resolvedEnd! },
+          quote: c.anchor.quote,
+        },
+      }));
+    fixture.calls.push({
+      type: "send",
+      body: { ...input, capturedSelection: scopes[0]?.selection },
+    });
     const turn: AgentTurn = {
       id: crypto.randomUUID(),
       createdAt: Date.now(),
@@ -124,6 +139,19 @@ const agent: ExternalWritingClient = {
         revision: input.attachment.revision,
         sourceDigest: input.attachment.sourceDigest,
         selection: input.attachment.selection,
+        ...(input.attachment.research
+          ? { research: { status: "unavailable", sources: [] } as const }
+          : {}),
+        ...(scopes.length
+          ? {
+              batch: {
+                comments,
+                scopes,
+                unresolved: [],
+                locks: annotations.locks,
+              },
+            }
+          : {}),
       },
     };
     sessions.get(id)!.turns.push(turn);
@@ -161,11 +189,18 @@ const agent: ExternalWritingClient = {
       });
     // Deliberately deliver after abort too, to exercise the component's scope fence.
     const input = inputs.get(turnId)!;
-    if (input.attachment.selection) {
+    if (turn.context.batch?.scopes.length) {
       turn.proposal = {
         id: crypto.randomUUID(),
         context: turn.context,
-        text: "Revised 中文 paragraph.",
+        text: "",
+        batch: {
+          changes: turn.context.batch.scopes.map((scope) => ({
+            scopeId: scope.id,
+            text: "Revised 中文 paragraph.",
+          })),
+          unresolved: [],
+        },
       };
       emit({ type: "proposal", proposal: turn.proposal });
     }
@@ -187,7 +222,7 @@ const agent: ExternalWritingClient = {
     const turn = sessions.get(sessionId)!.turns.find((t) => t.id === turnId)!;
     const input = inputs.get(turnId)!;
     const attachment = input.attachment,
-      selection = attachment.selection!;
+      selection = turn.context.batch!.scopes[0]!.selection;
     const doc = await client.markdownProjects!.readDocument(
       projectId,
       attachment.kind,
@@ -203,13 +238,19 @@ const agent: ExternalWritingClient = {
       throw new Error("MARKDOWN_CONFLICT");
     const text =
       decoder.decode(bytes.subarray(0, selection.range.start)) +
-      turn.proposal!.text +
+      turn.proposal!.batch!.changes[0]!.text +
       decoder.decode(bytes.subarray(selection.range.end));
     const saved = await client.markdownProjects!.saveDocument(
       projectId,
       attachment.kind,
       { revision: doc.revision, text },
     );
+    for (const comment of turn.context.batch!.comments) {
+      await client.markdownProjects!.annotate(projectId, attachment.kind, {
+        action: "resolve",
+        id: comment.id,
+      });
+    }
     if (fixture.holdApply)
       await new Promise<void>((resolve) => {
         fixture.releaseApply = resolve;
@@ -220,6 +261,9 @@ const agent: ExternalWritingClient = {
       turnId,
       proposalId,
       revision: saved.revision!,
+      kind: attachment.kind,
+      appliedScopeIds: turn.context.batch!.scopes.map((scope) => scope.id),
+      complete: true,
     };
     receipts.set(proposalId, result);
     return result;

@@ -73,3 +73,36 @@ ownership. The root checked the menu and contents captures and passed the full
 78-case Markdown Chromium suite, including Chinese touch, review recovery,
 and actual video rendering and export. Workspace typecheck, contract checks,
 and formatting passed. Native desktop and live providers remain unverified.
+
+## WWP-T04–T06 — Direct writing and anchored questions
+
+This follow-up starts from the Web integration baseline `9ac469c`.
+
+- **WWP-AC09–11.** A block lock toggles one block in either document. Batch
+  controls remain available for multiple blocks. Draft generation saves directly
+  through the existing revision- and lock-checked writer. Replacement requires
+  confirmation and a conflicting result remains visible in conversation history.
+  The Outline tab precedes Manuscript. The manuscript footer counts rendered
+  text and selection in the shared editor.
+- **WWP-AC12–13.** The Claudian model picker and response layout were adapted
+  using the existing catalog and transcript. Model selection keeps the current
+  session, accepted turns keep their model, and retry retains the recorded
+  document context and current composer draft.
+- **WWP-AC14.** Questions use existing file-backed annotation anchors. The
+  composer sends a revision-note batch when applicable, then the captured
+  questions in document order. Durable read-only replies carry their own source
+  status. Matching question IDs in history summaries support readback after an
+  interrupted acknowledgement. Edited anchors, failed answers and unsent items
+  remain recoverable.
+
+The first stage passed 48 Markdown browser cases and six independent focused
+cases. The second passed 37 Agent browser cases, final targeted reruns and seven
+independent Chromium cases. A 320 px conversation and model menu were visually
+checked. Ponytail Review checked the file writer, inline selection, model
+picker, captured retries and question receipt/recovery callers.
+The third stage passed 41 Agent browser cases. After the final annotation
+acknowledgement guard, all four question cases and six independent question,
+source, and block cases passed. The guard was exercised with a delayed response
+and a newer inline question. The affected Rust conversation, research and
+lifecycle tests, source-projection units, typecheck, contracts check, and
+formatting passed. Browser and core validations used fixture providers.

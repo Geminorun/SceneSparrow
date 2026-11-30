@@ -2101,30 +2101,17 @@ for (const width of [1280, 960]) {
     await page.keyboard.press("Home");
     await page.keyboard.press("Shift+End");
     await toolbar.getByRole("button", { name: "Ask", exact: true }).click();
-    await expect(
-      page.getByRole("textbox", { name: "Message to Agent" }),
-    ).toBeFocused();
-    await expect(page.locator(".agent-context-chip")).toContainText(
-      "Review this passage 中文. Edited.",
-    );
-    if (width === 960)
-      await page
-        .getByRole("button", { name: "Close assistant", exact: true })
-        .click();
-    await outline.locator("h1").click();
-    await page.keyboard.press("Home");
-    await page.keyboard.press("Shift+End");
-    if (width === 960)
-      await page
-        .getByRole("button", { name: "Open assistant", exact: true })
-        .click();
-    await expect(page.locator(".agent-context-chip")).toContainText(
-      "Review this passage 中文. Edited.",
-    );
-    if (width === 960)
-      await page
-        .getByRole("button", { name: "Close assistant", exact: true })
-        .click();
+    const question = page.getByRole("dialog", {
+      name: "Question",
+      exact: true,
+    });
+    await expect(question.getByRole("textbox")).toBeFocused();
+    await question.getByRole("textbox").fill("What supports this passage?");
+    await question.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(outline).toBeFocused();
+    expect(
+      (await annotationsFile(page)).comments.filter((c: any) => c.question),
+    ).toHaveLength(1);
     await manuscript(page);
     await editor(page).fill("Manuscript block 中文");
     const manuscriptLock = page
@@ -2141,9 +2128,9 @@ for (const width of [1280, 960]) {
       .getByRole("button", { name: "Outline", exact: true })
       .click();
     expect((await outline.boundingBox())?.width).toBe(manuscriptWidth?.width);
-    await outline.locator(".markdown-comment-marker").click();
+    await outline.locator(".markdown-comment-marker").first().click();
     await popover.getByRole("button", { name: "Resolve", exact: true }).click();
-    await expect(outline.locator(".markdown-comment-marker")).toHaveCount(0);
+    await expect(outline.locator(".markdown-comment-marker")).toHaveCount(1);
     expect((await annotationsFile(page)).comments[0].status).toBe("resolved");
   });
 }

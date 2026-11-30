@@ -552,6 +552,7 @@ impl MarkdownProjects {
                 revision,
                 range,
                 text,
+                question,
             } => {
                 check(&revision)?;
                 if text.trim().is_empty() || text.len() > 16 * 1024 {
@@ -565,6 +566,7 @@ impl MarkdownProjects {
                 )?;
                 let mut data: Comments = self.sidecar(id, "comments.json")?;
                 data.comments.push(MarkdownComment {
+                    question,
                     id: Uuid::new_v4().to_string(),
                     kind: kind.clone(),
                     anchor: a,
@@ -597,6 +599,28 @@ impl MarkdownProjects {
                     return Err("MARKDOWN_CONFLICT");
                 }
                 comment.text = text;
+                self.write_sidecar(id, "comments.json", &data)?;
+            }
+            MarkdownAnnotationAction::AnswerQuestion { revision, question } => {
+                check(&revision)?;
+                let live = self
+                    .annotations_inner(id, kind.clone())?
+                    .comments
+                    .into_iter()
+                    .find(|c| c.id == question.id && c.question == Some(true))
+                    .ok_or("MARKDOWN_ANCHOR_INVALID")?;
+                let mut expected = question;
+                expected.status = live.status.clone();
+                if live != expected || live.anchor.resolved_start.is_none() {
+                    return Err("MARKDOWN_CONFLICT");
+                }
+                let mut data: Comments = self.sidecar(id, "comments.json")?;
+                let comment = data
+                    .comments
+                    .iter_mut()
+                    .find(|c| c.id == live.id && c.kind == kind)
+                    .ok_or("MARKDOWN_ANCHOR_INVALID")?;
+                comment.status = MarkdownCommentStatus::Resolved;
                 self.write_sidecar(id, "comments.json", &data)?;
             }
             MarkdownAnnotationAction::Resolve { id: comment_id } => {
@@ -648,7 +672,10 @@ impl MarkdownProjects {
             .comments
             .iter()
             .find(|c| {
-                c.id == comment_id && c.kind == kind && c.status == MarkdownCommentStatus::Open
+                c.id == comment_id
+                    && c.kind == kind
+                    && c.status == MarkdownCommentStatus::Open
+                    && c.question != Some(true)
             })
             .ok_or("MARKDOWN_ANCHOR_INVALID")?;
         let range = locate(&doc.text, revision, &blocks(&doc.text), &c.anchor, false)
@@ -1201,6 +1228,7 @@ mod tests {
                 &p.project_id,
                 kind.clone(),
                 MarkdownAnnotationAction::Comment {
+                    question: None,
                     revision: p.revision.clone(),
                     range: range(&p.text, "passage"),
                     text: "Original note".into(),
@@ -1304,6 +1332,7 @@ mod tests {
                 &p.project_id,
                 doc.kind.clone(),
                 MarkdownAnnotationAction::Comment {
+                    question: None,
                     revision: doc.revision.clone().unwrap(),
                     range: range(&doc.text, quote),
                     text: "Revise this span".into(),
@@ -1370,6 +1399,7 @@ mod tests {
                 &p.project_id,
                 doc.kind.clone(),
                 MarkdownAnnotationAction::Comment {
+                    question: None,
                     revision: p.revision.clone(),
                     range: range(&p.text, "Target 中文"),
                     text: "Improve".into(),

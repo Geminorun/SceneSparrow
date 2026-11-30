@@ -42,20 +42,19 @@ export function MarkdownEditor({
   guard,
   selection,
   lock,
-  ask,
   comment,
   annotations,
 }: {
   projection: SourceProjection;
   guard?: (source: string) => boolean;
   lock?: (ranges: MarkdownRange[], source: string, locked?: boolean) => void;
-  ask?: () => void;
   comment?: (
     source: string,
     range: MarkdownRange,
     text: string,
     existing?: MarkdownComment,
     resolve?: boolean,
+    question?: boolean,
   ) => Promise<MarkdownComment | undefined>;
   annotations?: MarkdownAnnotations;
   selection?: (
@@ -113,6 +112,7 @@ export function MarkdownEditor({
     left: number;
     top: number;
     existing?: MarkdownComment;
+    question?: boolean;
   } | null>(null);
   const [notePosition, setNotePosition] = useState<{
     left: number;
@@ -579,7 +579,7 @@ export function MarkdownEditor({
       top: Math.max(top, Math.min(coords.bottom + 6, bottom - height)),
     };
   }
-  function openNote(existing?: MarkdownComment) {
+  function openNote(existing?: MarkdownComment, question = existing?.question) {
     if (!editor || composing.current) return;
     const source = serialize(editor.state.doc);
     const { from, to } = editor.state.selection;
@@ -612,6 +612,7 @@ export function MarkdownEditor({
     setNote({
       source,
       range,
+      question: !!question,
       ...passage,
       ...placement(passage.to, 300, 244),
       ...(existing ? { existing } : {}),
@@ -644,6 +645,7 @@ export function MarkdownEditor({
           input,
           captured.existing,
           resolve,
+          captured.question,
         );
         if (editor?.isDestroyed || noteRef.current !== captured) return;
         if (noteTextRef.current !== input) {
@@ -855,18 +857,7 @@ export function MarkdownEditor({
           style={toolbar}
           onMouseDown={(event) => event.preventDefault()}
         >
-          <button
-            onClick={() => {
-              const captured = capturedText.current;
-              if (
-                editor &&
-                captured?.source === serialize(editor.state.doc) &&
-                editor.state.selection.from === captured.from &&
-                editor.state.selection.to === captured.to
-              )
-                ask?.();
-            }}
-          >
+          <button onClick={() => openNote(undefined, true)}>
             {t.markdownAsk}
           </button>
           <button onClick={() => openNote()}>{t.markdownCommentAction}</button>
@@ -1052,7 +1043,7 @@ export function MarkdownEditor({
         <div
           className="markdown-inline-comment"
           role="dialog"
-          aria-label={t.markdownComments}
+          aria-label={note.question ? t.agentQuestion : t.markdownComments}
           style={notePosition ?? { left: note.left, top: note.top }}
           onKeyDown={(event) => {
             if (
@@ -1067,7 +1058,7 @@ export function MarkdownEditor({
           }}
         >
           <label>
-            {t.markdownCommentText}
+            {note.question ? t.agentQuestion : t.markdownCommentText}
             <textarea
               ref={noteInput}
               value={noteText}

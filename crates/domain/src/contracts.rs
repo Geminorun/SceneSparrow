@@ -2046,6 +2046,13 @@ pub struct MarkdownComment {
     pub text: String,
     #[serde(rename = "status")]
     pub status: MarkdownCommentStatus,
+    #[serde(
+        rename = "question",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nonnull"
+    )]
+    pub question: Option<bool>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2089,6 +2096,13 @@ pub enum MarkdownAnnotationAction {
         range: MarkdownRange,
         #[serde(rename = "text")]
         text: String,
+        #[serde(
+            rename = "question",
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "present_nonnull"
+        )]
+        question: Option<bool>,
     },
     #[serde(rename = "unlock")]
     Unlock {
@@ -2119,6 +2133,13 @@ pub enum MarkdownAnnotationAction {
         previous_text: String,
         #[serde(rename = "text")]
         text: String,
+    },
+    #[serde(rename = "answerQuestion")]
+    AnswerQuestion {
+        #[serde(rename = "revision")]
+        revision: String,
+        #[serde(rename = "question")]
+        question: MarkdownComment,
     },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2203,6 +2224,13 @@ pub struct AgentAttachment {
         deserialize_with = "present_nonnull"
     )]
     pub research: Option<bool>,
+    #[serde(
+        rename = "questionId",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nonnull"
+    )]
+    pub question_id: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2594,6 +2622,13 @@ pub struct AgentConversationSummary {
     pub model_id: String,
     #[serde(rename = "title")]
     pub title: String,
+    #[serde(
+        rename = "questionIds",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nonnull"
+    )]
+    pub question_ids: Option<Vec<String>>,
     #[serde(rename = "updatedAt")]
     pub updated_at: i64,
 }

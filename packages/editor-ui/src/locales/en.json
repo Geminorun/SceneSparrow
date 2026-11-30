@@ -885,5 +885,9 @@
   "markdownDocumentStatistics": "Manuscript statistics",
   "markdownWordCount": "{count} words",
   "markdownParagraphCount": "{count} paragraphs",
-  "markdownSelectedWordCount": "{count} selected words"
+  "markdownSelectedWordCount": "{count} selected words",
+  "agentQuestion": "Question",
+  "agentSaveQuestion": "Save question",
+  "agentPendingQuestions": "{count} pending questions",
+  "agentReviseNotes": "Revise the document according to its pending revision notes."
 }

@@ -181,15 +181,6 @@ export function MarkdownWorkspace({
       } | null
     >
   >({ manuscript: null, outline: null });
-  const selectionsRef = useRef(selections);
-  selectionsRef.current = selections;
-  const [agentAttachment, setAgentAttachment] = useState<{
-    kind: MarkdownDocumentKind;
-    owner: Buffer;
-    selected: NonNullable<typeof selections.manuscript>;
-  } | null>(null);
-  const agentAttachmentRef = useRef(agentAttachment);
-  agentAttachmentRef.current = agentAttachment;
   const annotationGeneration = useRef({ manuscript: 0, outline: 0 });
   function annotated(kind: MarkdownDocumentKind, data: MarkdownAnnotations) {
     annotationGeneration.current[kind]++;
@@ -313,7 +304,6 @@ export function MarkdownWorkspace({
     setView("manuscript");
     setWritingBusy(false);
     setSelections({ manuscript: null, outline: null });
-    setAgentAttachment(null);
     setAnnotations({
       manuscript: emptyAnnotations(),
       outline: emptyAnnotations(),
@@ -587,20 +577,6 @@ export function MarkdownWorkspace({
     [outlineCurrent?.project.projectId, outlineCurrent?.editorSession],
   );
   const activeBuffer = documentBufferFor(activeKind());
-  const agentSelection = agentAttachment?.selected;
-  const agentExcerpt = useMemo(
-    () =>
-      agentSelection?.explicit
-        ? new TextDecoder("utf-8", { ignoreBOM: true })
-            .decode(
-              new TextEncoder()
-                .encode(agentSelection.source)
-                .subarray(agentSelection.range.start, agentSelection.range.end),
-            )
-            .slice(0, 120)
-        : null,
-    [agentSelection],
-  );
   const saving = !!activeBuffer?.saving;
   const saveFailed = !!activeBuffer?.failed;
   const autosavePaused = !!activeBuffer?.paused;
@@ -712,7 +688,9 @@ export function MarkdownWorkspace({
     } else if (restoreFocus && commentsTrigger.current?.isConnected)
       commentsTrigger.current.focus();
   }
-  function showComments() {
+  const [questionEditor, setQuestionEditor] = useState(false);
+  function showComments(question = false) {
+    setQuestionEditor(question);
     const kind = sourceOpen.current ? sourceKind.current : activeKind();
     const owner = documentBufferFor(kind);
     const selected = selections[kind];
@@ -850,10 +828,7 @@ export function MarkdownWorkspace({
             selected.source !== documentBufferFor(kind)?.text
           }
           onMouseDown={(event) => event.preventDefault()}
-          onClick={() => {
-            if (sourceOpen.current) closeSource(false);
-            askSelection(kind);
-          }}
+          onClick={() => showComments(true)}
         >
           {t.markdownAsk}
         </button>
@@ -878,7 +853,7 @@ export function MarkdownWorkspace({
           aria-label={t.markdownAddComment}
           disabled={!hasSelection}
           onMouseDown={(event) => event.preventDefault()}
-          onClick={showComments}
+          onClick={() => showComments()}
         >
           <WorkspaceIcon name="comment" />
         </button>
@@ -1057,22 +1032,6 @@ export function MarkdownWorkspace({
       projectId: current.project.projectId,
     };
   }
-  function askSelection(kind: MarkdownDocumentKind) {
-    const selected = selectionsRef.current[kind];
-    const owner = documentBufferFor(kind);
-    if (
-      !selected?.explicit ||
-      !owner ||
-      selected.source !== owner.text ||
-      selected.range.end <= selected.range.start
-    )
-      return;
-    setAgentAttachment({ kind, owner, selected });
-    pane.open("agent");
-    requestAnimationFrame(() =>
-      document.getElementById("markdown-agent-composer")?.focus(),
-    );
-  }
   async function inlineComment(
     kind: MarkdownDocumentKind,
     source: string,
@@ -1080,6 +1039,7 @@ export function MarkdownWorkspace({
     text: string,
     existing?: MarkdownComment,
     resolve = false,
+    question = false,
   ) {
     const capture = await prepareReview(kind);
     if (capture.text !== source) throw new ApiError("MARKDOWN_CONFLICT");
@@ -1100,7 +1060,13 @@ export function MarkdownWorkspace({
               previousText: existing.text,
               text,
             }
-        : { action: "comment", revision: capture.revision, range, text },
+        : {
+            action: "comment",
+            revision: capture.revision,
+            range,
+            text,
+            ...(question ? { question: true } : {}),
+          },
     );
     if (documentBufferFor(kind) === capture.session) annotated(kind, data);
     return data.comments.find((comment) =>
@@ -1233,28 +1199,6 @@ export function MarkdownWorkspace({
     const current = documentBufferFor(kind);
     if (!current || current !== owner)
       throw new ApiError("AGENT_CONTEXT_INVALID");
-    const attached = agentAttachmentRef.current;
-    const selected =
-      attached?.kind === kind && attached.owner === current
-        ? attached.selected
-        : null;
-    if (selected?.explicit && selected.source !== current.text)
-      throw new ApiError("AGENT_CONTEXT_STALE");
-    if (selected?.explicit && selected.range.end <= selected.range.start)
-      throw new ApiError("AGENT_SELECTION_INVALID");
-    const selection = selected?.explicit
-      ? {
-          range: { ...selected.range },
-          quote: new TextDecoder("utf-8", {
-            fatal: true,
-            ignoreBOM: true,
-          }).decode(
-            new TextEncoder()
-              .encode(current.text)
-              .subarray(selected.range.start, selected.range.end),
-          ),
-        }
-      : null;
     const captured: AgentCapture = {
       projectId: current.project.projectId,
       kind,
@@ -1262,7 +1206,7 @@ export function MarkdownWorkspace({
       epoch: current.epoch,
       text: current.text,
       revision: current.project.revision,
-      selection,
+      selection: null,
     };
     const unchanged = () => {
       if (
@@ -1273,10 +1217,9 @@ export function MarkdownWorkspace({
         throw new ApiError("AGENT_CONTEXT_STALE");
     };
     if (
-      selection ||
       current.text !== current.project.text ||
       annotationsRef.current[kind].comments.some(
-        (comment) => comment.status === "open",
+        (comment) => comment.status === "open" && !comment.question,
       )
     ) {
       if (current.pending) await current.pending;
@@ -1896,28 +1839,105 @@ export function MarkdownWorkspace({
                           }
                           composition={composition}
                           documentLabel={
-                            (agentAttachment?.kind ?? activeKind()) ===
-                            "outline"
+                            activeKind() === "outline"
                               ? t.writingOutline
                               : t.manuscript
                           }
-                          quote={agentExcerpt}
                           pendingComments={
-                            annotations[
-                              agentAttachment?.kind ?? activeKind()
-                            ].comments.filter(
-                              (comment) => comment.status === "open",
+                            annotations[activeKind()].comments.filter(
+                              (comment) =>
+                                comment.status === "open" && !comment.question,
                             ).length
                           }
-                          clearSelection={
-                            agentAttachment
-                              ? () => setAgentAttachment(null)
-                              : undefined
+                          pendingQuestions={
+                            annotations[activeKind()].comments.filter(
+                              (c) => c.status === "open" && c.question,
+                            ).length
                           }
+                          captureQuestions={(capture) =>
+                            annotationsRef.current[
+                              capture?.kind ?? activeKind()
+                            ].comments
+                              .filter((c) => c.status === "open" && c.question)
+                              .map((c) => structuredClone(c))
+                              .sort(
+                                (a, b) =>
+                                  (a.anchor.resolvedStart ?? Infinity) -
+                                  (b.anchor.resolvedStart ?? Infinity),
+                              )
+                          }
+                          refreshQuestions={async (capture, questions) => {
+                            validateAgent(capture, "AGENT_CONTEXT_STALE");
+                            const data = await client.annotations(
+                              capture.projectId,
+                              capture.kind,
+                            );
+                            validateAgent(capture, "AGENT_CONTEXT_STALE");
+                            const identity = (q: MarkdownComment) =>
+                              JSON.stringify([
+                                q.id,
+                                q.kind,
+                                q.text,
+                                q.question,
+                                q.anchor.sourceRevision,
+                                q.anchor.start,
+                                q.anchor.end,
+                                q.anchor.quote,
+                                q.anchor.fingerprint,
+                                q.anchor.structure,
+                                q.anchor.before,
+                                q.anchor.after,
+                              ]);
+                            return questions
+                              .flatMap((original) => {
+                                const live = data.comments.find(
+                                  (q) => q.id === original.id,
+                                );
+                                return live?.status === "open" &&
+                                  identity(live) === identity(original)
+                                  ? [live]
+                                  : [];
+                              })
+                              .sort(
+                                (a, b) =>
+                                  (a.anchor.resolvedStart ?? Infinity) -
+                                  (b.anchor.resolvedStart ?? Infinity),
+                              );
+                          }}
+                          settleQuestion={async (capture, question) => {
+                            validateAgent(capture, "AGENT_CONTEXT_STALE");
+                            const generation =
+                              annotationGeneration.current[capture.kind];
+                            const data = await client.annotate(
+                              capture.projectId,
+                              capture.kind,
+                              {
+                                action: "answerQuestion",
+                                revision: capture.revision!,
+                                question,
+                              },
+                            );
+                            if (
+                              documentBufferFor(capture.kind) ===
+                              capture.session
+                            ) {
+                              if (
+                                annotationGeneration.current[capture.kind] ===
+                                  generation &&
+                                documentBufferFor(capture.kind)?.project
+                                  .revision === capture.revision
+                              )
+                                annotated(capture.kind, data);
+                              else
+                                await refreshAnnotations(
+                                  capture.kind,
+                                  capture.projectId,
+                                );
+                            }
+                          }}
                           prepareIntent={() => {
-                            const kind = agentAttachment?.kind ?? activeKind();
-                            const owner =
-                              agentAttachment?.owner ?? documentBufferFor(kind);
+                            const kind = activeKind();
+                            const owner = documentBufferFor(kind);
                             return () => prepareAgent(kind, owner);
                           }}
                           validate={(capture) =>
@@ -2121,7 +2141,10 @@ export function MarkdownWorkspace({
                       <WorkspaceIcon name="menu" />
                     </summary>
                     <div className="document-menu-content">
-                      <button disabled={!activeBuffer} onClick={showComments}>
+                      <button
+                        disabled={!activeBuffer}
+                        onClick={() => showComments()}
+                      >
                         {t.markdownManageComments}
                       </button>
                       <button
@@ -2241,8 +2264,14 @@ export function MarkdownWorkspace({
                           }))
                         }
                         annotations={annotations.outline}
-                        ask={() => askSelection("outline")}
-                        comment={(source, range, text, existing, resolve) =>
+                        comment={(
+                          source,
+                          range,
+                          text,
+                          existing,
+                          resolve,
+                          question,
+                        ) =>
                           inlineComment(
                             "outline",
                             source,
@@ -2250,6 +2279,7 @@ export function MarkdownWorkspace({
                             text,
                             existing,
                             resolve,
+                            question,
                           )
                         }
                         lock={(ranges, source, locked) =>
@@ -2325,8 +2355,14 @@ export function MarkdownWorkspace({
                           }))
                         }
                         annotations={annotations.manuscript}
-                        ask={() => askSelection("manuscript")}
-                        comment={(source, range, text, existing, resolve) =>
+                        comment={(
+                          source,
+                          range,
+                          text,
+                          existing,
+                          resolve,
+                          question,
+                        ) =>
                           inlineComment(
                             "manuscript",
                             source,
@@ -2334,6 +2370,7 @@ export function MarkdownWorkspace({
                             text,
                             existing,
                             resolve,
+                            question,
                           )
                         }
                         lock={(ranges, source, locked) =>
@@ -2498,9 +2535,16 @@ export function MarkdownWorkspace({
               client={platformClient}
               t={t}
               kind={commentsKind}
+              question={questionEditor}
               annotations={annotations[commentsKind]}
               selection={
-                commentsSelection?.ranges.length ? commentsSelection : null
+                commentsSelection &&
+                (commentsSelection.ranges.length ||
+                  (questionEditor &&
+                    commentsSelection.range.end >
+                      commentsSelection.range.start))
+                  ? commentsSelection
+                  : null
               }
               composition={composition}
               prepare={prepareReview}

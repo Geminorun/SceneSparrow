@@ -338,6 +338,7 @@ mod tests {
                     request_id: "ask".into(),
                     instruction: question.into(),
                     attachment: AgentAttachment {
+                        question_id: None,
                         research: Some(true),
                         kind: MarkdownDocumentKind::Manuscript,
                         revision: Some(project.revision.clone()),

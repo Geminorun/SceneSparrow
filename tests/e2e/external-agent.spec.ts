@@ -27,19 +27,28 @@ async function seed(page: Page) {
   await expect(page.getByTestId("save-status")).toHaveText("Saved");
 }
 async function selectFirst(page: Page) {
-  await page.evaluate(() => {
-    (window as any).agentFixture.explicitSelection = true;
-  });
+  const projectId = new URL(page.url()).searchParams.get("project")!;
+  const annotations = await (
+    await page.request.get(
+      `/api/v1/markdown-projects/${projectId}/documents/manuscript/annotations`,
+    )
+  ).json();
+  if (annotations.comments.some((c: any) => c.status === "open" && !c.question))
+    return;
   await visual(page).locator("p").first().click();
   await page.keyboard.press("Home");
   await page.keyboard.press("Shift+End");
   await page
     .getByRole("toolbar", { name: "Selection actions" })
-    .getByRole("button", { name: "Ask", exact: true })
+    .getByRole("button", { name: "Comment", exact: true })
     .click();
-  await expect(page.locator(".agent-context-chip")).toContainText(
-    "Selected text",
-  );
+  const dialog = page.getByRole("dialog", {
+    name: "Comments and locks",
+    exact: true,
+  });
+  await dialog.getByRole("textbox").fill("Revise this passage");
+  await dialog.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
 }
 async function agent(page: Page) {
   await page.getByRole("tab", { name: "Agent", exact: true }).click();
@@ -146,7 +155,7 @@ test("EWA-AC01/04 selection proposal keeps its target across tabs and applies on
   await selectFirst(page);
   await agent(page);
   await expect(page.locator(".agent-context-chip")).toContainText(
-    "Selected text",
+    "Open comments: 1",
   );
   await hold(page, "hold");
   await send(page, "Revise this paragraph");
@@ -176,7 +185,7 @@ test("EWA-AC01/04 selection proposal keeps its target across tabs and applies on
     .click();
   await expect(visual(page)).toContainText("Revised 中文 paragraph.");
   await expect(visual(page)).toContainText("Second paragraph.");
-  expect((await calls(page, "send"))[0].body.attachment.selection.quote).toBe(
+  expect((await calls(page, "send"))[0].body.capturedSelection.quote).toBe(
     "First paragraph.",
   );
   expect((await calls(page, "apply")).length).toBe(1);
@@ -199,7 +208,7 @@ test("EWA-AC02 local edits and late apply preserve input", async ({ page }) => {
     .getByRole("button", { name: "Apply this change", exact: true })
     .click();
   await expect(page.locator(".agent-turn")).toContainText(
-    "The target document changed.",
+    "The saved document changed. Download your local text before refreshing.",
   );
   await expect(visual(page)).toContainText("Local change");
   expect(await calls(page, "apply")).toHaveLength(0);
@@ -302,10 +311,10 @@ test("EWA-AC02 a failed selected preflight save preserves local text and never s
 }) => {
   await setup(page);
   await seed(page);
+  await selectFirst(page);
   await visual(page).locator("p").first().click();
   await page.keyboard.press("End");
   await page.keyboard.type(" unsaved");
-  await selectFirst(page);
   await agent(page);
   await page.route("**/api/v1/markdown-projects/*", async (route) => {
     if (route.request().method() === "POST")
@@ -429,7 +438,7 @@ test("EWA-AC04 IME Send waits, pins the original tab and keeps newer composer in
   const sent = (await calls(page, "send"))[0];
   expect(sent.body.instruction).toBe("修改所选文字");
   expect(sent.body.attachment.kind).toBe("manuscript");
-  expect(sent.body.attachment.selection.quote).toBe("First paragraph.");
+  expect(sent.body.capturedSelection.quote).toBe("First paragraph.");
   await expect(composer(page)).toHaveValue("A newer unsent question");
 });
 
@@ -472,7 +481,7 @@ test("EWA-AC05 checking repaired availability in Settings updates the visible co
   expect(await calls(page, "send")).toHaveLength(0);
 });
 
-test("EWA-AC03 stopping a later turn does not strand an earlier Apply acknowledgment", async ({
+test("EWA-AC03 stopping a later preflight does not strand an earlier Apply acknowledgment", async ({
   page,
 }) => {
   await setup(page);
@@ -494,7 +503,6 @@ test("EWA-AC03 stopping a later turn does not strand an earlier Apply acknowledg
     )
     .toBe(true);
   await closeReview(page);
-  await page.getByRole("button", { name: "Remove quote", exact: true }).click();
   await visual(page).locator("p").last().click();
   await page.keyboard.press("End");
   await expect(page.locator(".agent-context-chip")).toContainText(
@@ -502,10 +510,13 @@ test("EWA-AC03 stopping a later turn does not strand an earlier Apply acknowledg
   );
   await hold(page, "hold");
   await send(page, "Question while Apply settles");
-  await expect(page.getByText("Partial reply", { exact: true })).toBeVisible();
+  await expect(page.locator(".agent-turn").last()).toHaveAttribute(
+    "data-agent-status",
+    "running",
+  );
+  expect(await calls(page, "send")).toHaveLength(1);
   await page.getByRole("button", { name: "Stop", exact: true }).click();
   await release(page, "releaseApply");
-  await release(page);
   await expect(page.getByText("Applied", { exact: true })).toBeVisible();
   await expect(visual(page)).toContainText("Revised 中文 paragraph.");
   expect(await calls(page, "close")).toHaveLength(0);
@@ -553,10 +564,10 @@ test("EWA-AC02 source changes while the selected save is pending abort dispatch"
 }) => {
   await setup(page);
   await seed(page);
+  await selectFirst(page);
   await visual(page).locator("p").first().click();
   await page.keyboard.press("End");
   await page.keyboard.type(" unsaved");
-  await selectFirst(page);
   await agent(page);
   let releaseSave!: () => void,
     saving = false;
@@ -583,7 +594,7 @@ test("EWA-AC02 source changes while the selected save is pending abort dispatch"
   expect(await calls(page, "send")).toHaveLength(0);
 });
 
-test("EWA-AC01/04 source selections preserve surrounding raw Markdown bytes", async ({
+test("AWR-AC08 source questions preserve surrounding raw Markdown bytes", async ({
   page,
 }) => {
   await setup(page);
@@ -607,25 +618,36 @@ test("EWA-AC01/04 source selections preserve surrounding raw Markdown bytes", as
     .locator(".source-fallback .markdown-source-actions")
     .getByRole("button", { name: "Ask", exact: true })
     .click();
+  const comments = page.getByRole("dialog", {
+    name: "Manage comments",
+    exact: true,
+  });
+  await comments
+    .getByRole("textbox", { name: "Question", exact: true })
+    .fill("What supports this source claim?");
+  await comments
+    .getByRole("button", { name: "Save question", exact: true })
+    .click();
+  await comments.getByRole("button", { name: "Close", exact: true }).click();
   await agent(page);
-  await expect(page.locator(".agent-context-chip")).toContainText(
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(page.locator(".agent-turn")).toHaveAttribute(
+    "data-agent-status",
+    "completed",
+  );
+  await expect(page.locator(".agent-research-quote")).toContainText(
     "Original 中文.",
   );
-  await send(page, "Revise this source selection");
-  await openReview(page);
-  await page
-    .getByRole("button", { name: "Apply this change", exact: true })
-    .click();
-  await expect(page.getByText("Applied", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Review changes", exact: true }),
+  ).toHaveCount(0);
   const saved = await (
     await page.request.get(`/api/v1/markdown-projects/${project.projectId}`)
   ).json();
-  expect(saved.text).toBe(
-    raw.replace("Original 中文.", "Revised 中文 paragraph."),
-  );
+  expect(saved.text).toBe(raw);
 });
 
-test("AWR-AC02 ordinary selection keeps the explicitly attached Agent quote", async ({
+test("AWR-AC02 ordinary selection keeps the saved revision note at its original quote", async ({
   page,
 }) => {
   await setup(page);
@@ -635,11 +657,11 @@ test("AWR-AC02 ordinary selection keeps the explicitly attached Agent quote", as
   await page.keyboard.press("Home");
   await page.keyboard.press("Shift+End");
   await expect(page.locator(".agent-context-chip")).toContainText(
-    "First paragraph.",
+    "Open comments: 1",
   );
   await send(page, "Revise the attached passage");
   await expect.poll(() => calls(page, "send")).toHaveLength(1);
-  expect((await calls(page, "send"))[0].body.attachment.selection.quote).toBe(
+  expect((await calls(page, "send"))[0].body.capturedSelection.quote).toBe(
     "First paragraph.",
   );
 });
