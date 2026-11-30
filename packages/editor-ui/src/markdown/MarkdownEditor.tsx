@@ -4,6 +4,7 @@ import { Extension, type Editor } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import { Plugin } from "@tiptap/pm/state";
+import { closeHistory } from "@tiptap/pm/history";
 import StarterKit from "@tiptap/starter-kit";
 import { ApiError } from "@scenesparrow/platform-client";
 import { WorkspaceIcon } from "../ui/WorkspaceIcon";
@@ -22,7 +23,12 @@ import {
   utf8Offset,
   type SourceProjection,
 } from "./source-projection";
-import { anchorRange, editorBlocks, commentSpans } from "./editor-annotations";
+import {
+  anchorRange,
+  editorBlocks,
+  commentSpans,
+  blockDeletion,
+} from "./editor-annotations";
 
 export function MarkdownEditor({
   projection,
@@ -42,7 +48,7 @@ export function MarkdownEditor({
 }: {
   projection: SourceProjection;
   guard?: (source: string) => boolean;
-  lock?: (ranges: MarkdownRange[], source: string) => void;
+  lock?: (ranges: MarkdownRange[], source: string, locked?: boolean) => void;
   ask?: () => void;
   comment?: (
     source: string,
@@ -79,6 +85,22 @@ export function MarkdownEditor({
       source: string;
     }[]
   >([]);
+  const [blockSelection, setBlockSelection] = useState<{
+    source: string;
+    indices: number[];
+    anchor: number;
+  } | null>(null);
+  const blockSelectionRef = useRef(blockSelection);
+  blockSelectionRef.current = blockSelection;
+  const [menu, setMenu] = useState<{ left: number; top: number } | null>(null);
+  const blockMenu = useRef<HTMLDivElement>(null);
+  const [deletedCount, setDeletedCount] = useState(0);
+  const capturedText = useRef<{
+    source: string;
+    from: number;
+    to: number;
+    range: MarkdownRange;
+  } | null>(null);
   const [toolbar, setToolbar] = useState<{ left: number; top: number } | null>(
     null,
   );
@@ -90,6 +112,10 @@ export function MarkdownEditor({
     left: number;
     top: number;
     existing?: MarkdownComment;
+  } | null>(null);
+  const [notePosition, setNotePosition] = useState<{
+    left: number;
+    top: number;
   } | null>(null);
   const noteRef = useRef(note);
   noteRef.current = note;
@@ -158,26 +184,27 @@ export function MarkdownEditor({
                 const source = serialize(state.doc);
                 const blocks = editorBlocks(state.doc, source);
                 const decorations: Decoration[] = [];
-                const lockedRanges = new Set(
+                const lockedRanges =
                   annotationsRef.current?.locks.flatMap((lock) =>
                     lock.anchors.flatMap((anchor) => {
                       const range = anchorRange(source, anchor);
-                      return range ? [`${range.start}:${range.end}`] : [];
+                      return range ? [range] : [];
                     }),
-                  ),
-                );
+                  ) ?? [];
                 for (const [index, { block, position }] of blocks.entries()) {
-                  const locked = lockedRanges.has(
-                    `${block.start}:${block.end}`,
+                  const locked = lockedRanges.some(
+                    ({ start, end }) =>
+                      start <= block.start && end >= block.end,
                   );
+                  const selected =
+                    blockSelectionRef.current?.source === source &&
+                    blockSelectionRef.current.indices.includes(index);
                   decorations.push(
                     Decoration.node(
                       position.start,
                       position.start + position.size,
                       {
-                        class: locked
-                          ? "markdown-locked-block"
-                          : "markdown-lockable-block",
+                        class: `${locked ? "markdown-locked-block" : "markdown-lockable-block"}${selected ? " markdown-selected-block" : ""}`,
                         "data-lock-block": String(index),
                       },
                     ),
@@ -277,11 +304,29 @@ export function MarkdownEditor({
           callbacks.current.save();
           return true;
         }
+        if (event.key === "Escape" && blockSelectionRef.current) {
+          event.preventDefault();
+          chooseBlocks(null);
+          return true;
+        }
+        if (
+          (event.key === "Delete" || event.key === "Backspace") &&
+          blockSelectionRef.current &&
+          !event.isComposing &&
+          event.keyCode !== 229 &&
+          !composing.current
+        ) {
+          event.preventDefault();
+          deleteBlocks();
+          return true;
+        }
         return false;
       },
       handleDOMEvents: {
         compositionstart: () => {
           composing.current = true;
+          clearTimeout(settle.current);
+          capturedText.current = null;
           setToolbar(null);
           composition.composition(scope, true);
           return false;
@@ -304,8 +349,13 @@ export function MarkdownEditor({
         },
       },
     },
-    onSelectionUpdate: ({ editor }) => selected(editor),
+    onSelectionUpdate: ({ editor }) => {
+      chooseBlocks(null);
+      selected(editor);
+    },
     onUpdate: ({ editor }) => {
+      chooseBlocks(null);
+      capturedText.current = null;
       callbacks.current.changed(serialize(editor.state.doc));
       selected(editor);
     },
@@ -363,21 +413,143 @@ export function MarkdownEditor({
             };
         }
       }
+      capturedText.current =
+        !empty && range.end > range.start ? { source, from, to, range } : null;
       callbacks.current.selection(chosen, range, source, !empty);
-    } else
+    } else {
+      capturedText.current = null;
       callbacks.current.selection([], { start: 0, end: 0 }, source, !empty);
+    }
     clearTimeout(settle.current);
     setToolbar(null);
     if (!empty && !composing.current)
       settle.current = setTimeout(() => {
-        if (
-          !editor.isFocused ||
-          composing.current ||
-          editor.state.selection.empty
-        )
-          return;
-        setToolbar(placement(editor.state.selection.to, 168, 44));
+        if (composing.current || editor.state.selection.empty) return;
+        measureToolbar();
       }, 160);
+  }
+  function chooseBlocks(value: typeof blockSelection) {
+    const previous = blockSelectionRef.current;
+    if (
+      previous === value ||
+      (previous &&
+        value &&
+        previous.source === value.source &&
+        previous.anchor === value.anchor &&
+        previous.indices.length === value.indices.length &&
+        previous.indices.every((index, i) => index === value.indices[i]))
+    )
+      return;
+    blockSelectionRef.current = value;
+    setBlockSelection(value);
+    setMenu(null);
+    if (value) {
+      clearTimeout(settle.current);
+      capturedText.current = null;
+      setToolbar(null);
+    }
+    if (editor && !editor.isDestroyed)
+      editor.view.dispatch(editor.state.tr.setMeta("blockSelection", true));
+  }
+  function blockRanges() {
+    if (!editor || !blockSelectionRef.current) return [];
+    const chosen = blockSelectionRef.current;
+    if (serialize(editor.state.doc) !== chosen.source) return [];
+    return editorBlocks(editor.state.doc, chosen.source)
+      .filter((_, index) => chosen.indices.includes(index))
+      .map(({ block }) => ({
+        start: utf8Offset(chosen.source, block.start),
+        end: utf8Offset(chosen.source, block.end),
+      }));
+  }
+  function pickBlock(index: number, shift = false, toggle = false) {
+    if (!editor) return;
+    const source = serialize(editor.state.doc);
+    const previous =
+      blockSelectionRef.current?.source === source
+        ? blockSelectionRef.current
+        : null;
+    const anchor = previous?.anchor ?? index;
+    const indices = shift
+      ? Array.from(
+          { length: Math.abs(index - anchor) + 1 },
+          (_, i) => Math.min(index, anchor) + i,
+        )
+      : toggle && previous
+        ? previous.indices.includes(index)
+          ? previous.indices.filter((value) => value !== index)
+          : [...previous.indices, index]
+        : [index];
+    chooseBlocks(
+      indices.length
+        ? { source, indices, anchor: shift ? anchor : index }
+        : null,
+    );
+  }
+  function deleteBlocks() {
+    const chosen = blockSelectionRef.current;
+    if (!editor || !chosen || chosen.source !== serialize(editor.state.doc))
+      return;
+    const deletion = blockDeletion(
+      editor.state.doc,
+      chosen.source,
+      chosen.indices,
+    );
+    let transaction = closeHistory(editor.state.tr);
+    for (const range of deletion.ranges)
+      transaction = transaction.delete(range.from, range.to);
+    const source = serialize(transaction.doc);
+    if (callbacks.current.guard && !callbacks.current.guard(source)) {
+      notice.report("MARKDOWN_LOCKED");
+      return;
+    }
+    editor.view.dispatch(transaction);
+    editor.view.dispatch(closeHistory(editor.state.tr));
+    setDeletedCount(deletion.count);
+    chooseBlocks(null);
+    editor.view.dom.focus({ preventScroll: true });
+  }
+  function insideBlockSelection(target: HTMLElement) {
+    const indices = blockSelectionRef.current?.indices ?? [];
+    let block = target.closest("[data-lock-block]");
+    while (block) {
+      if (indices.includes(Number(block.getAttribute("data-lock-block"))))
+        return true;
+      block = block.parentElement?.closest("[data-lock-block]") ?? null;
+    }
+    return false;
+  }
+  function menuLock(locked: boolean) {
+    const chosen = blockSelectionRef.current;
+    const ranges = blockRanges();
+    if (chosen && ranges.length) lock?.(ranges, chosen.source, locked);
+    setMenu(null);
+  }
+  function measureToolbar() {
+    const captured = capturedText.current;
+    if (
+      !editor ||
+      !captured ||
+      captured.source !== serialize(editor.state.doc) ||
+      composing.current
+    ) {
+      setToolbar(null);
+      return;
+    }
+    const start = editor.view.coordsAtPos(captured.from);
+    const end = editor.view.coordsAtPos(captured.to);
+    const main = shell.current
+      ?.closest(".manuscript-main")
+      ?.getBoundingClientRect();
+    const top = Math.max(0, main?.top ?? 0);
+    const bottom = Math.min(
+      window.innerHeight,
+      main?.bottom ?? window.innerHeight,
+    );
+    const visible =
+      Math.max(start.bottom, end.bottom) > top &&
+      Math.min(start.top, end.top) < bottom;
+    setToolbar(visible ? placement(captured.to, 168, 44) : null);
   }
   function placement(pos: number, width: number, height: number) {
     if (!editor) return { left: 0, top: 0 };
@@ -416,30 +588,20 @@ export function MarkdownEditor({
       };
       passage = { from: spans[0]!.from, to: spans.at(-1)!.to };
     } else {
-      const selected = editorBlocks(editor.state.doc, source).filter(
-        ({ position }) => from < position.end && to > position.start,
-      );
-      const first = selected[0],
-        last = selected.at(-1);
-      if (!first || !last || from === to) return;
-      const start = sourceTextRange(
-        source,
-        first.block,
-        from - first.position.textStart,
-        to - first.position.textStart,
-      );
-      const end = sourceTextRange(
-        source,
-        last.block,
-        from - last.position.textStart,
-        to - last.position.textStart,
-      );
-      if (!start || !end) return;
-      range = {
-        start: utf8Offset(source, start.start),
-        end: utf8Offset(source, end.end),
-      };
+      const captured = capturedText.current;
+      if (
+        !captured ||
+        captured.source !== source ||
+        editor.state.selection.from !== captured.from ||
+        editor.state.selection.to !== captured.to
+      ) {
+        setToolbar(null);
+        return;
+      }
+      range = captured.range;
+      passage = { from: captured.from, to: captured.to };
     }
+    setNotePosition(null);
     setNote({
       source,
       range,
@@ -498,6 +660,22 @@ export function MarkdownEditor({
     }
   }
   useEffect(() => {
+    if (!menu) return;
+    blockMenu.current
+      ?.querySelector<HTMLButtonElement>("button:not(:disabled)")
+      ?.focus({ preventScroll: true });
+    const dismiss = (event: PointerEvent) => {
+      if (
+        !(event.target as HTMLElement).closest(
+          ".markdown-block-menu,.markdown-block-controls,.markdown-block-selection-summary",
+        )
+      )
+        setMenu(null);
+    };
+    document.addEventListener("pointerdown", dismiss);
+    return () => document.removeEventListener("pointerdown", dismiss);
+  }, [menu]);
+  useEffect(() => {
     if (note) noteInput.current?.focus();
   }, [note]);
 
@@ -527,6 +705,10 @@ export function MarkdownEditor({
       if (!shell.current) return;
       const source = serialize(editor.state.doc);
       const origin = shell.current.getBoundingClientRect();
+      measureToolbar();
+      const open = noteRef.current;
+      if (open && open.source === source)
+        setNotePosition(placement(open.to, 300, 244));
       setGutter(
         editorBlocks(editor.state.doc, source).flatMap(
           ({ block, position }, index) => {
@@ -556,20 +738,22 @@ export function MarkdownEditor({
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(measure);
     };
-    const dismiss = () => setToolbar(null);
+
     editor.on("update", schedule);
     const observer = new ResizeObserver(schedule);
     observer.observe(shell.current);
     shell.current
       .closest(".manuscript-main")
-      ?.addEventListener("scroll", dismiss);
+      ?.addEventListener("scroll", schedule);
+    window.addEventListener("resize", schedule);
     schedule();
     return () => {
       observer.disconnect();
       editor.off("update", schedule);
       shell.current
         ?.closest(".manuscript-main")
-        ?.removeEventListener("scroll", dismiss);
+        ?.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
       cancelAnimationFrame(frame);
     };
   }, [editor, annotations]);
@@ -585,6 +769,66 @@ export function MarkdownEditor({
     <div
       className="markdown-editor-shell"
       ref={shell}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          setMenu(null);
+          chooseBlocks(null);
+        }
+        if (
+          (event.key === "Delete" || event.key === "Backspace") &&
+          blockSelectionRef.current &&
+          !(event.target as HTMLElement).closest(".tiptap,textarea") &&
+          !event.nativeEvent.isComposing
+        ) {
+          event.preventDefault();
+          deleteBlocks();
+        }
+      }}
+      onMouseDown={(event) => {
+        const target = (event.target as HTMLElement).closest(
+          "[data-lock-block]",
+        );
+        if (
+          event.button === 2 &&
+          target &&
+          insideBlockSelection(event.target as HTMLElement)
+        )
+          event.preventDefault();
+        if (
+          event.button === 0 &&
+          (event.target as HTMLElement).closest(".tiptap")
+        )
+          chooseBlocks(null);
+      }}
+      onContextMenu={(event) => {
+        const target = (event.target as HTMLElement).closest(
+          "[data-lock-block]",
+        );
+        if (!editor || !target) return;
+        event.preventDefault();
+        const index = Number(target.getAttribute("data-lock-block"));
+        const chosen = blockSelectionRef.current;
+        if (!chosen || !insideBlockSelection(event.target as HTMLElement)) {
+          const source = serialize(editor.state.doc);
+          const text = capturedText.current;
+          const indices =
+            text?.source === source
+              ? editorBlocks(editor.state.doc, source).flatMap(
+                  ({ position }, i) =>
+                    text.from < position.end && text.to > position.start
+                      ? [i]
+                      : [],
+                )
+              : [];
+          if (indices.includes(index))
+            chooseBlocks({ source, indices, anchor: indices[0]! });
+          else pickBlock(index);
+        }
+        setMenu({
+          left: Math.max(8, Math.min(event.clientX, window.innerWidth - 240)),
+          top: Math.max(8, Math.min(event.clientY, window.innerHeight - 180)),
+        });
+      }}
       onMouseLeave={() => setHoveredBlock(-1)}
       onMouseMove={(event) => {
         const target = (event.target as HTMLElement).closest(
@@ -604,7 +848,20 @@ export function MarkdownEditor({
           style={toolbar}
           onMouseDown={(event) => event.preventDefault()}
         >
-          <button onClick={ask}>{t.markdownAsk}</button>
+          <button
+            onClick={() => {
+              const captured = capturedText.current;
+              if (
+                editor &&
+                captured?.source === serialize(editor.state.doc) &&
+                editor.state.selection.from === captured.from &&
+                editor.state.selection.to === captured.to
+              )
+                ask?.();
+            }}
+          >
+            {t.markdownAsk}
+          </button>
           <button onClick={() => openNote()}>{t.markdownCommentAction}</button>
         </div>
       )}
@@ -617,34 +874,165 @@ export function MarkdownEditor({
             style={{ top: block.top, height: block.height }}
           >
             <button
-              aria-label={
-                block.locked ? t.markdownUnlock : t.markdownLockSelection
-              }
-              title={`${block.locked ? t.markdownLocked : t.markdownLockSelection}: ${block.quote}`}
+              aria-label={t.markdownSelectBlock}
+              title={`${t.markdownSelectBlock}${block.locked ? ` · ${t.markdownLocked}` : ""}: ${block.quote}`}
               className={block.locked ? "markdown-lock-marker" : undefined}
               onMouseDown={(event) => event.preventDefault()}
-              onClick={() =>
-                lock(
-                  [
-                    {
-                      start: utf8Offset(block.source, block.range.start),
-                      end: utf8Offset(block.source, block.range.end),
-                    },
-                  ],
-                  block.source,
+              aria-pressed={
+                blockSelection?.indices.includes(block.index) ?? false
+              }
+              onClick={(event) =>
+                pickBlock(
+                  block.index,
+                  event.shiftKey,
+                  event.ctrlKey || event.metaKey,
                 )
               }
+              onKeyDown={(event) => {
+                if (
+                  event.key === "ArrowDown" ||
+                  (event.shiftKey && event.key === "F10")
+                ) {
+                  event.preventDefault();
+                  if (!blockSelectionRef.current?.indices.includes(block.index))
+                    pickBlock(block.index);
+                  setMenu(
+                    placement(
+                      editorBlocks(editor!.state.doc, block.source)[
+                        block.index
+                      ]!.position.start,
+                      240,
+                      180,
+                    ),
+                  );
+                }
+              }}
             >
-              <WorkspaceIcon name={block.locked ? "lock" : "unlock"} />
+              <WorkspaceIcon name={block.locked ? "lock" : "menu"} />
             </button>
           </div>
         ))}
+      <span className="visually-hidden" role="status">
+        {deletedCount > 0
+          ? t.markdownBlocksDeleted.replace("{count}", String(deletedCount))
+          : ""}
+      </span>
+      {blockSelection && (
+        <div className="markdown-block-selection-summary" role="status">
+          {t.markdownBlocksSelected.replace(
+            "{count}",
+            String(blockSelection.indices.length),
+          )}
+          <button
+            onClick={() =>
+              setMenu(
+                menu
+                  ? null
+                  : placement(
+                      editorBlocks(editor!.state.doc, blockSelection.source)[
+                        blockSelection.indices[0]!
+                      ]!.position.start,
+                      240,
+                      180,
+                    ),
+              )
+            }
+          >
+            {t.markdownBlockActions}
+          </button>
+        </div>
+      )}
+      {menu &&
+        blockSelection &&
+        (() => {
+          const ranges = blockRanges();
+          const source = blockSelection.source;
+          const anchors =
+            annotations?.locks
+              .flatMap((value) => value.anchors)
+              .flatMap((anchor) => {
+                const range = anchorRange(source, anchor);
+                return range
+                  ? [
+                      {
+                        start: utf8Offset(source, range.start),
+                        end: utf8Offset(source, range.end),
+                      },
+                    ]
+                  : [];
+              }) ?? [];
+          const unlocked = ranges.filter(
+            (range) =>
+              !anchors.some(
+                (anchor) =>
+                  anchor.start === range.start && anchor.end === range.end,
+              ),
+          ).length;
+          const locked = ranges.length - unlocked;
+          const count = blockDeletion(
+            editor!.state.doc,
+            source,
+            blockSelection.indices,
+          ).count;
+          return (
+            <div
+              className="markdown-block-menu"
+              ref={blockMenu}
+              onKeyDown={(event) => {
+                if (
+                  !["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)
+                )
+                  return;
+                event.preventDefault();
+                const items = [
+                  ...event.currentTarget.querySelectorAll<HTMLButtonElement>(
+                    "button:not(:disabled)",
+                  ),
+                ];
+                const current = items.indexOf(
+                  document.activeElement as HTMLButtonElement,
+                );
+                const next =
+                  event.key === "Home"
+                    ? 0
+                    : event.key === "End"
+                      ? items.length - 1
+                      : (current +
+                          (event.key === "ArrowDown" ? 1 : -1) +
+                          items.length) %
+                        items.length;
+                items[next]?.focus();
+              }}
+              role="menu"
+              aria-label={t.markdownBlockActions}
+              style={menu}
+            >
+              <button
+                role="menuitem"
+                disabled={!unlocked}
+                onClick={() => menuLock(true)}
+              >
+                {t.markdownLockCount.replace("{count}", String(unlocked))}
+              </button>
+              <button
+                role="menuitem"
+                disabled={!locked}
+                onClick={() => menuLock(false)}
+              >
+                {t.markdownUnlockCount.replace("{count}", String(locked))}
+              </button>
+              <button role="menuitem" onClick={deleteBlocks}>
+                {t.markdownDeleteCount.replace("{count}", String(count))}
+              </button>
+            </div>
+          );
+        })()}
       {note && (
         <div
           className="markdown-inline-comment"
           role="dialog"
           aria-label={t.markdownComments}
-          style={{ left: note.left, top: note.top }}
+          style={notePosition ?? { left: note.left, top: note.top }}
           onKeyDown={(event) => {
             if (
               event.key === "Escape" &&

@@ -432,6 +432,55 @@ impl MarkdownProjects {
         // Validate both sidecars before any mutation so a failed response cannot conceal a successful write.
         self.annotations_inner(id, kind.clone())?;
         match action {
+            MarkdownAnnotationAction::LockBlocks {
+                revision,
+                ranges,
+                locked,
+            } => {
+                check(&revision)?;
+                if ranges.is_empty() || ranges.len() > 1000 {
+                    return Err("MARKDOWN_ANCHOR_INVALID");
+                }
+                let parsed = blocks(&doc.text);
+                let mut selected = vec![];
+                for range in ranges {
+                    let block = parsed
+                        .iter()
+                        .find(|block| {
+                            block.range.start as i64 == range.start
+                                && block.range.end as i64 == range.end
+                        })
+                        .ok_or("MARKDOWN_ANCHOR_INVALID")?;
+                    let value =
+                        anchor(&doc, &parsed, block.range.clone(), block.structure.clone())?;
+                    if locate(&doc.text, &revision, &parsed, &value, true).is_none() {
+                        return Err("MARKDOWN_LOCK_CONFLICT");
+                    }
+                    selected.push((block.range.clone(), value));
+                }
+                let mut data: Locks = self.sidecar(id, "locks.json")?;
+                // Resolve every affected anchor before changing any legacy grouped lock.
+                for lock in data.locks.iter_mut().filter(|lock| lock.kind == kind) {
+                    let mut retained = vec![];
+                    for value in &lock.anchors {
+                        let range = locate(&doc.text, &revision, &parsed, value, true)
+                            .ok_or("MARKDOWN_LOCK_CONFLICT")?;
+                        if !selected.iter().any(|(chosen, _)| *chosen == range) {
+                            retained.push(value.clone());
+                        }
+                    }
+                    lock.anchors = retained;
+                }
+                data.locks.retain(|lock| !lock.anchors.is_empty());
+                if locked {
+                    data.locks.push(MarkdownLock {
+                        id: Uuid::new_v4().to_string(),
+                        kind: kind.clone(),
+                        anchors: selected.into_iter().map(|(_, value)| value).collect(),
+                    });
+                }
+                self.write_sidecar(id, "locks.json", &data)?;
+            }
             MarkdownAnnotationAction::Lock { revision, ranges } => {
                 check(&revision)?;
                 if ranges.is_empty() || ranges.len() > 1000 {
@@ -657,6 +706,120 @@ mod tests {
                 },
             )
             .unwrap()
+    }
+    #[test]
+    fn mai_ac02_partial_legacy_unlock_is_atomic_and_preserves_overlapping_anchors() {
+        let root = tempfile::tempdir().unwrap();
+        let store = MarkdownProjects::open(root.path()).unwrap();
+        let project = store
+            .create(
+                "# 中文
+
+- Parent
+  - Child
+- Sibling"
+                    .into(),
+            )
+            .unwrap();
+        let doc = store
+            .read_document(&project.project_id, MarkdownDocumentKind::Manuscript)
+            .unwrap();
+        lock(&store, &doc, &["# 中文", "- Sibling"]);
+        lock(
+            &store,
+            &doc,
+            &[
+                "- Parent
+  - Child",
+                "- Child",
+            ],
+        );
+        let path = root.path().join(&project.project_id).join("locks.json");
+        let before = std::fs::read(&path).unwrap();
+        let revision = doc.revision.clone().unwrap();
+        let update = |revision: String, ranges: Vec<MarkdownRange>, locked| {
+            store.annotate(
+                &project.project_id,
+                doc.kind.clone(),
+                MarkdownAnnotationAction::LockBlocks {
+                    revision,
+                    ranges,
+                    locked,
+                },
+            )
+        };
+        assert_eq!(
+            update("stale".into(), vec![range(&doc.text, "# 中文")], false).unwrap_err(),
+            "MARKDOWN_CONFLICT"
+        );
+        assert_eq!(
+            update(
+                revision.clone(),
+                vec![
+                    range(&doc.text, "# 中文"),
+                    MarkdownRange { start: 0, end: 1 }
+                ],
+                false
+            )
+            .unwrap_err(),
+            "MARKDOWN_ANCHOR_INVALID"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        let result = update(
+            revision.clone(),
+            vec![range(&doc.text, "# 中文"), range(&doc.text, "- Child")],
+            false,
+        )
+        .unwrap();
+        let quotes: Vec<_> = result
+            .locks
+            .iter()
+            .flat_map(|lock| &lock.anchors)
+            .map(|anchor| anchor.quote.as_str())
+            .collect();
+        assert_eq!(
+            quotes,
+            vec![
+                "- Sibling",
+                "- Parent
+  - Child"
+            ]
+        );
+        assert_eq!(
+            store
+                .save_document(
+                    &project.project_id,
+                    doc.kind.clone(),
+                    Some(&revision),
+                    doc.text.replace("Child", "Changed")
+                )
+                .unwrap_err(),
+            "MARKDOWN_LOCKED"
+        );
+        let result = update(
+            revision,
+            vec![range(&doc.text, "# 中文"), range(&doc.text, "- Sibling")],
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            result
+                .locks
+                .iter()
+                .flat_map(|lock| &lock.anchors)
+                .filter(|anchor| anchor.quote == "- Sibling")
+                .count(),
+            1
+        );
+        let reopened = MarkdownProjects::open(root.path()).unwrap();
+        assert_eq!(
+            reopened
+                .annotations(&project.project_id, doc.kind)
+                .unwrap()
+                .locks
+                .len(),
+            2
+        );
     }
     #[test]
     fn mor_ac04_shared_exact_protection_moves_ambiguity_and_corrupt_sidecars() {

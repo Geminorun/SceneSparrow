@@ -1363,7 +1363,13 @@ test("@web-smoke MOR-AC04: shared block locks survive reload, guard source and v
   await page
     .locator(".markdown-editor-shell")
     .filter({ has: editor(page) })
-    .getByRole("button", { name: "Lock selected blocks", exact: true })
+    .getByRole("button", { name: "Select block", exact: true })
+    .click();
+  await page
+    .getByRole("button", { name: "Block actions", exact: true })
+    .click();
+  await page
+    .getByRole("menuitem", { name: "Lock blocks (1)", exact: true })
     .click();
   await expect
     .poll(async () => (await annotationsFile(page, "manuscript")).locks.length)
@@ -2005,6 +2011,10 @@ for (const width of [1280, 960]) {
     await firstLock.focus();
     await expect(firstLock).toBeFocused();
     await firstLock.press("Enter");
+    await firstLock.press("ArrowDown");
+    await page
+      .getByRole("menuitem", { name: "Lock blocks (1)", exact: true })
+      .click();
     await expect(outline.locator("h1")).toHaveClass(/markdown-locked-block/);
     const after = await outline.locator("h1").boundingBox();
     expect(after?.x).toBe(before?.x);
@@ -2110,6 +2120,10 @@ for (const width of [1280, 960]) {
       .first();
     await manuscriptLock.focus();
     await manuscriptLock.press("Enter");
+    await manuscriptLock.press("ArrowDown");
+    await page
+      .getByRole("menuitem", { name: "Lock blocks (1)", exact: true })
+      .click();
     await expect(editor(page).locator("p").first()).toHaveClass(
       /markdown-locked-block/,
     );
@@ -2219,3 +2233,201 @@ test("AWR-AC02: inline comment saves preserve newer drafts, note ownership and I
     "resolved",
   );
 });
+
+test("MAI-AC01–03: block gestures, subtree delete/undo, legacy unlock and real mouse comments survive narrow scrolling", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 960, height: 720 });
+  await page.goto("/");
+  await preferences(page, "off");
+  const raw =
+    "# 中文标题\n\n第一段 **保留**。\n\n- 父项\n  - 子项\n    - 孙项\n- 兄弟\n\n最后一段中文。\n\n" +
+    Array.from({ length: 12 }, (_, i) => `后续段落 ${i}。`).join("\n\n");
+  await importFile(page, Buffer.from(raw));
+  const canvas = page.locator(".document-layout .markdown-editor-shell");
+  const handles = canvas.getByRole("button", {
+    name: "Select block",
+    exact: true,
+  });
+  await handles.nth(3).click({ force: true });
+  await handles.nth(3).press("ArrowDown");
+  await page
+    .getByRole("menuitem", { name: "Lock blocks (1)", exact: true })
+    .click();
+  await expect(editor(page).locator("li").nth(1)).toHaveClass(
+    /markdown-locked-block/,
+  );
+  await expect(editor(page).locator("li").first()).not.toHaveClass(
+    /markdown-locked-block/,
+  );
+  await handles.nth(2).click({ force: true });
+  await handles.nth(2).press("Delete");
+  await expect(editor(page).locator("li")).toHaveCount(4);
+  await handles.nth(3).click({ force: true });
+  await handles.nth(3).press("ArrowDown");
+  await page
+    .getByRole("menuitem", { name: "Unlock blocks (1)", exact: true })
+    .click();
+  await expect(editor(page).locator("li").nth(1)).not.toHaveClass(
+    /markdown-locked-block/,
+  );
+  // A right click on another gutter must not turn a distant text selection into a delete target.
+  await editor(page).locator("h1").click();
+  await page.keyboard.press("Home");
+  await page.keyboard.press("Shift+End");
+  await handles.nth(5).click({ button: "right", force: true });
+  await page
+    .getByRole("menuitem", { name: "Delete blocks (1)", exact: true })
+    .click();
+  await expect(editor(page).locator("h1")).toHaveText("中文标题");
+  await expect(editor(page).locator("li")).toHaveCount(3);
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(editor(page).locator("li")).toHaveCount(4);
+  await handles.nth(2).click({ force: true });
+  await editor(page).locator("li").first().click({ button: "right" });
+  await expect(
+    page.getByRole("menuitem", { name: "Delete blocks (3)", exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("menuitem", { name: "Delete blocks (3)", exact: true })
+    .click();
+  await expect(editor(page).locator("li")).toHaveText(["兄弟"]);
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(editor(page).locator("li")).toHaveCount(4);
+  await handles.first().click({ force: true });
+  await handles.nth(1).click({ modifiers: ["Shift"], force: true });
+  await editor(page).locator("h1").click({ button: "right" });
+  await expect(
+    page.getByRole("menuitem", { name: "Lock blocks (2)", exact: true }),
+  ).toBeVisible();
+  await page
+    .getByRole("menuitem", { name: "Lock blocks (2)", exact: true })
+    .click();
+  await expect
+    .poll(
+      async () =>
+        (await annotationsFile(page, "manuscript")).locks[0]?.anchors.length,
+    )
+    .toBe(2);
+  await handles.first().click({ force: true });
+  await handles.first().press("ArrowDown");
+  await page
+    .getByRole("menuitem", { name: "Unlock blocks (1)", exact: true })
+    .click();
+  await expect
+    .poll(
+      async () =>
+        (await annotationsFile(page, "manuscript")).locks[0]?.anchors.length,
+    )
+    .toBe(1);
+  await handles.first().click({ force: true });
+  await handles.nth(1).click({ modifiers: ["ControlOrMeta"], force: true });
+  await editor(page).locator("h1").click({ button: "right" });
+  await expect(
+    page.getByRole("menuitem", { name: "Lock blocks (1)", exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("menuitem", { name: "Unlock blocks (1)", exact: true }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await handles.nth(1).click({ force: true });
+  await handles.nth(1).press("Delete");
+  await expect(editor(page)).toContainText("第一段 保留。");
+  await page.keyboard.press("Escape");
+  // Drag through a heading and list items with the real pointer, then scroll before clicking Comment.
+  await editor(page)
+    .locator("h1")
+    .click({ position: { x: 2, y: 10 } });
+  const first = await editor(page).locator("h1").boundingBox();
+  const last = await editor(page).locator("li > p").nth(1).boundingBox();
+  await page.mouse.move(first!.x + 2, first!.y + first!.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(last!.x + last!.width - 5, last!.y + last!.height / 2, {
+    steps: 15,
+  });
+  await page.mouse.up();
+  const toolbar = page.getByRole("toolbar", {
+    name: "Selection actions",
+    exact: true,
+  });
+  await expect(toolbar).toBeVisible();
+  await page
+    .locator(".manuscript-main")
+    .evaluate((node) => node.scrollBy(0, 28));
+  const endpoint = await editor(page).locator("li > p").nth(1).boundingBox();
+  await page.setViewportSize({
+    width: 980,
+    height: Math.floor(endpoint!.y - 4),
+  });
+  const viewport = await page.locator(".manuscript-main").boundingBox();
+  expect(
+    (await editor(page).locator("li > p").nth(1).boundingBox())!.y,
+  ).toBeGreaterThan(viewport!.y + viewport!.height);
+  await expect(toolbar).toBeVisible();
+  await toolbar.getByRole("button", { name: "Comment", exact: true }).click();
+  await page.setViewportSize({ width: 980, height: 720 });
+  const popover = page.getByRole("dialog", {
+    name: "Comments and locks",
+    exact: true,
+  });
+  await popover.getByRole("textbox").fill("解释中文列表。");
+  await page
+    .locator(".manuscript-main")
+    .evaluate((node) => node.scrollBy(0, 12));
+  await popover.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(popover).toBeHidden();
+  const notes = await annotationsFile(page, "manuscript");
+  expect(notes.comments[0].anchor.quote).toContain("中文标题");
+  expect(notes.comments[0].anchor.quote).toContain("子项");
+});
+
+for (const kind of ["manuscript", "outline"] as const) {
+  test(`MAI-AC01: ${kind} empty nested items save/reopen and whole-block keyboard deletion has one undo`, async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await preferences(page, "off");
+    const path = `/api/v1/markdown-projects/${projectId(page)}/documents/${kind}`;
+    const initial = await (await page.request.get(path)).json();
+    const raw =
+      "# 保留标题\n\n* Parent\n  * Child\n  *\n* **Sibling**\n\n原文尾段。\n";
+    await page.request.post(path, {
+      data: { revision: initial.revision, text: raw },
+    });
+    await page.reload();
+    if (kind === "outline") await outlineTab(page);
+    const target = kind === "outline" ? outlineEditor(page) : editor(page);
+    const canvas = page.locator(
+      kind === "outline"
+        ? ".outline-surface .markdown-editor-shell"
+        : ".document-layout .markdown-editor-shell",
+    );
+    const handles = canvas.getByRole("button", {
+      name: "Select block",
+      exact: true,
+    });
+    await expect(target.locator("li")).toHaveCount(4);
+    await expect(target.locator("li > p").nth(2)).toHaveText("");
+    await handles.nth(3).click({ force: true });
+    await handles.nth(3).press("Backspace");
+    await expect(target.locator("li")).toHaveCount(3);
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(target.locator("li")).toHaveCount(4);
+    await save(page);
+    await page.reload();
+    if (kind === "outline") await outlineTab(page);
+    await expect(target.locator("li")).toHaveCount(4);
+    await handles.nth(1).click({ force: true });
+    await handles.nth(1).press("Delete");
+    await expect(target.locator("li")).toHaveText(["Sibling"]);
+    await expect(target.locator("h1")).toHaveText("保留标题");
+    await expect(target).toContainText("原文尾段。");
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(target.locator("li")).toHaveCount(4);
+    await handles.first().click({ force: true });
+    await handles.first().press("Delete");
+    await expect(target.locator("h1")).toHaveCount(0);
+    await page.keyboard.press("ControlOrMeta+z");
+    await expect(target.locator("h1")).toHaveText("保留标题");
+  });
+}

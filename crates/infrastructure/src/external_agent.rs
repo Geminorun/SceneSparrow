@@ -86,6 +86,14 @@ fn batch_context(text: &str, annotations: MarkdownAnnotations) -> AgentBatchCont
         unresolved,
     }
 }
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RequestRecord {
+    session: String,
+    turn: String,
+    payload: AgentRequestPayload,
+}
+const REQUEST_SIDECAR: &str = "agent-requests.json";
 impl MarkdownProjects {
     fn write_conversation_file(
         &self,
@@ -336,6 +344,13 @@ impl AgentDocuments for MarkdownProjects {
         let directory = self.validated_directory(project)?.join("conversations");
         regular(&directory, true)?;
         let path = directory.join(format!("{id}.json"));
+        if let Err(error) = std::fs::symlink_metadata(&path) {
+            return Err(if error.kind() == std::io::ErrorKind::NotFound {
+                "AGENT_SESSION_NOT_FOUND"
+            } else {
+                "MARKDOWN_STORAGE_UNAVAILABLE"
+            });
+        }
         let view: AgentSession = serde_json::from_slice(&read(&path, 4 * 1024 * 1024)?)
             .map_err(|_| "AGENT_STATE_UNAVAILABLE")?;
         if view.id != id
@@ -388,6 +403,64 @@ impl AgentDocuments for MarkdownProjects {
             &format!("summary-{}.json", view.id),
             &summary,
         )
+    }
+    fn save_request(
+        &self,
+        project: &str,
+        session: &str,
+        turn: &str,
+        payload: &AgentRequestPayload,
+    ) -> Result<()> {
+        if [session, turn].iter().any(|id| {
+            uuid::Uuid::parse_str(id)
+                .ok()
+                .map(|v| v.to_string())
+                .as_deref()
+                != Some(*id)
+        }) {
+            return Err("AGENT_REQUEST_INVALID");
+        }
+        let _guard = self
+            .writer
+            .lock()
+            .map_err(|_| "MARKDOWN_STORAGE_UNAVAILABLE")?;
+        let mut records: Vec<RequestRecord> = self.sidecar(project, REQUEST_SIDECAR)?;
+        if records
+            .iter()
+            .any(|r| r.session == session && r.turn == turn)
+        {
+            return Ok(());
+        }
+        records.push(RequestRecord {
+            session: session.into(),
+            turn: turn.into(),
+            payload: payload.clone(),
+        });
+        while records.len() > 16
+            || serde_json::to_vec(&records)
+                .map_err(|_| "AGENT_STATE_UNAVAILABLE")?
+                .len()
+                > 4 * 1024 * 1024
+        {
+            records.remove(0);
+        }
+        self.write_sidecar(project, REQUEST_SIDECAR, &records)
+    }
+    fn load_request(
+        &self,
+        project: &str,
+        session: &str,
+        turn: &str,
+    ) -> Result<Option<AgentRequestPayload>> {
+        let _guard = self
+            .writer
+            .lock()
+            .map_err(|_| "MARKDOWN_STORAGE_UNAVAILABLE")?;
+        let records: Vec<RequestRecord> = self.sidecar(project, REQUEST_SIDECAR)?;
+        Ok(records
+            .into_iter()
+            .find(|r| r.session == session && r.turn == turn)
+            .map(|r| r.payload))
     }
     fn select_conversation(&self, project: &str, id: Option<&str>) -> Result<()> {
         self.write_conversation_file(project, "current.json", &id)
@@ -664,6 +737,274 @@ mod conversation_tests {
         }
     }
     #[test]
+    fn mai_ac08_request_sidecar_has_a_byte_bound_and_bounded_reads() {
+        let root = tempfile::tempdir().unwrap();
+        let store = MarkdownProjects::open(root.path()).unwrap();
+        let project = store.create("Document".into()).unwrap();
+        let session = uuid::Uuid::new_v4().to_string();
+        let payload = AgentRequestPayload {
+            engine_id: "codex".into(),
+            model_id: "model".into(),
+            instructions: "Instructions".into(),
+            text: "x".repeat(512 * 1024),
+        };
+        let mut ids = vec![];
+        for _ in 0..12 {
+            let turn = uuid::Uuid::new_v4().to_string();
+            store
+                .save_request(&project.project_id, &session, &turn, &payload)
+                .unwrap();
+            ids.push(turn);
+        }
+        let path = store
+            .validated_directory(&project.project_id)
+            .unwrap()
+            .join(REQUEST_SIDECAR);
+        assert!(std::fs::metadata(&path).unwrap().len() <= 4 * 1024 * 1024);
+        assert!(
+            store
+                .load_request(&project.project_id, &session, &ids[0])
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .load_request(&project.project_id, &session, &ids[11])
+                .unwrap(),
+            Some(payload)
+        );
+        assert_eq!(
+            store
+                .save_request(
+                    &project.project_id,
+                    "../unsafe",
+                    &ids[11],
+                    &AgentRequestPayload {
+                        engine_id: "codex".into(),
+                        model_id: "model".into(),
+                        instructions: String::new(),
+                        text: String::new()
+                    }
+                )
+                .unwrap_err(),
+            "AGENT_REQUEST_INVALID"
+        );
+        std::fs::write(path, vec![b' '; 4 * 1024 * 1024 + 1]).unwrap();
+        assert!(
+            store
+                .load_request(&project.project_id, &session, &ids[11])
+                .is_err()
+        );
+    }
+    #[test]
+    fn mai_ac08_request_capture_is_opt_in_bounded_durable_and_does_not_fail_the_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Arc::new(MarkdownProjects::open(root.path()).unwrap());
+        let project = store.create("Original 中文".into()).unwrap();
+        let sessions = AgentSessions::new(store.clone(), Arc::new(Fixture));
+        let owner = sessions
+            .create(
+                &project.project_id,
+                AgentCreateSession {
+                    request_id: "create".into(),
+                    engine_id: "codex".into(),
+                    model_id: "fixture-model".into(),
+                },
+            )
+            .unwrap();
+        let payload = AgentRequestPayload {
+            engine_id: "codex".into(),
+            model_id: "fixture-model".into(),
+            instructions: "Exact application instructions".into(),
+            text: "Original 中文".into(),
+        };
+        let mut turns = vec![];
+        for n in 0..19 {
+            let request = AgentSendTurn {
+                request_id: format!("turn-{n}"),
+                capture_request: if n == 0 { None } else { Some(true) },
+                instruction: "Question".into(),
+                attachment: AgentAttachment {
+                    research: None,
+                    kind: MarkdownDocumentKind::Manuscript,
+                    revision: Some(project.revision.clone()),
+                    source_digest: project.revision.clone(),
+                    selection: None,
+                    buffer: None,
+                },
+            };
+            let (turn, _) = sessions
+                .start(&project.project_id, &owner.id, request)
+                .unwrap();
+            sessions
+                .emit(
+                    &project.project_id,
+                    &owner.id,
+                    &turn.id,
+                    AgentDelta::Request(payload.clone()),
+                )
+                .unwrap();
+            sessions
+                .release_dispatch(&project.project_id, &owner.id, &turn.id)
+                .unwrap();
+            sessions
+                .finish(
+                    &project.project_id,
+                    &owner.id,
+                    &turn.id,
+                    Ok(AgentOutput {
+                        changes: None,
+                        replacement: None,
+                        reply: "Answer".into(),
+                    }),
+                )
+                .unwrap();
+            if n == 0 {
+                assert!(
+                    !store
+                        .validated_directory(&project.project_id)
+                        .unwrap()
+                        .join(REQUEST_SIDECAR)
+                        .exists()
+                );
+                assert!(
+                    sessions
+                        .request_details(&project.project_id, &owner.id, &turn.id)
+                        .unwrap()
+                        .request
+                        .is_none()
+                );
+            }
+            turns.push(turn.id);
+        }
+        let records: Vec<RequestRecord> =
+            store.sidecar(&project.project_id, REQUEST_SIDECAR).unwrap();
+        assert_eq!(records.len(), 16);
+        let bytes = store
+            .exchange(&project.project_id, &project.revision, None)
+            .unwrap();
+        let archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        assert!(
+            !archive
+                .file_names()
+                .any(|name| name.contains("agent-requests"))
+        );
+        let saved: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(
+                store
+                    .validated_directory(&project.project_id)
+                    .unwrap()
+                    .join("conversations")
+                    .join(format!("{}.json", owner.id)),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(!saved.to_string().contains("Exact application instructions"));
+        drop(sessions);
+        let restarted_store = Arc::new(MarkdownProjects::open(root.path()).unwrap());
+        let restarted = AgentSessions::new(restarted_store.clone(), Arc::new(Fixture));
+        restarted_store
+            .save_document(
+                &project.project_id,
+                MarkdownDocumentKind::Manuscript,
+                Some(project.revision.as_str()),
+                "Edited later".into(),
+            )
+            .unwrap();
+        assert!(
+            restarted
+                .request_details(&project.project_id, &owner.id, &turns[0])
+                .unwrap()
+                .request
+                .is_none()
+        );
+        assert!(
+            restarted
+                .request_details(&project.project_id, &owner.id, &turns[2])
+                .unwrap()
+                .request
+                .is_none()
+        );
+        assert_eq!(
+            restarted
+                .request_details(&project.project_id, &owner.id, &turns[3])
+                .unwrap()
+                .request,
+            Some(payload)
+        );
+        assert_eq!(
+            restarted
+                .request_details(&project.project_id, &owner.id, "not-a-turn")
+                .unwrap_err(),
+            "AGENT_TURN_NOT_FOUND"
+        );
+        // An unavailable optional sidecar cannot change a successful downstream operation.
+        let directory = restarted_store
+            .validated_directory(&project.project_id)
+            .unwrap();
+        std::fs::remove_file(directory.join(REQUEST_SIDECAR)).unwrap();
+        std::fs::create_dir(directory.join(REQUEST_SIDECAR)).unwrap();
+        let current = restarted_store.read(&project.project_id).unwrap();
+        let (turn, _) = restarted
+            .start(
+                &project.project_id,
+                &owner.id,
+                AgentSendTurn {
+                    request_id: "capture-failure".into(),
+                    capture_request: Some(true),
+                    instruction: "Question again".into(),
+                    attachment: AgentAttachment {
+                        research: None,
+                        kind: MarkdownDocumentKind::Manuscript,
+                        revision: Some(current.revision.clone()),
+                        source_digest: current.revision,
+                        selection: None,
+                        buffer: None,
+                    },
+                },
+            )
+            .unwrap();
+        restarted
+            .emit(
+                &project.project_id,
+                &owner.id,
+                &turn.id,
+                AgentDelta::Request(AgentRequestPayload {
+                    engine_id: "codex".into(),
+                    model_id: "fixture-model".into(),
+                    instructions: "Instructions".into(),
+                    text: "Sent".into(),
+                }),
+            )
+            .unwrap();
+        restarted
+            .release_dispatch(&project.project_id, &owner.id, &turn.id)
+            .unwrap();
+        restarted
+            .finish(
+                &project.project_id,
+                &owner.id,
+                &turn.id,
+                Ok(AgentOutput {
+                    changes: None,
+                    replacement: None,
+                    reply: "Success".into(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(
+            restarted
+                .read(&project.project_id, &owner.id)
+                .unwrap()
+                .turns
+                .last()
+                .unwrap()
+                .status,
+            AgentTurnStatus::Completed
+        );
+    }
+    #[test]
     fn awr_ac03_restart_restores_context_dispositions_results_and_interrupted_retry() {
         let root = tempfile::tempdir().unwrap();
         let store = Arc::new(MarkdownProjects::open(root.path()).unwrap());
@@ -680,6 +1021,7 @@ mod conversation_tests {
             )
             .unwrap();
         let request = |id: &str| AgentSendTurn {
+            capture_request: None,
             request_id: id.into(),
             instruction: "First instruction 中文".into(),
             attachment: AgentAttachment {
@@ -829,6 +1171,7 @@ mod conversation_tests {
                 project,
                 &owner.id,
                 AgentSendTurn {
+                    capture_request: None,
                     request_id: "discard-turn".into(),
                     instruction: "Discard this".into(),
                     attachment: AgentAttachment {
@@ -965,6 +1308,7 @@ mod batch_tests {
                 &doc.project_id,
                 &owner.id,
                 AgentSendTurn {
+                    capture_request: None,
                     request_id: "send".into(),
                     instruction: "Revise this draft".into(),
                     attachment: AgentAttachment {

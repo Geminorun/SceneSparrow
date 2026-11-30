@@ -835,7 +835,11 @@ export function MarkdownWorkspace({
   function selectionLocked(kind: MarkdownDocumentKind) {
     return selectedLocks(kind).length > 0;
   }
-  function toggleLock(kind: MarkdownDocumentKind, selected = selections[kind]) {
+  function toggleLock(
+    kind: MarkdownDocumentKind,
+    selected = selections[kind],
+    locked?: boolean,
+  ) {
     const initial = documentBufferFor(kind);
     if (!selected?.ranges.length || !initial) return;
     void composition
@@ -845,35 +849,17 @@ export function MarkdownWorkspace({
           selected.source !== initial.text
         )
           throw new ApiError("MARKDOWN_CONFLICT");
-        const existing = selectedLocks(kind, selected);
-        if (existing.some((lock) => lock.anchors.length > 1)) {
-          pane.open("review");
-          requestAnimationFrame(() => {
-            const tools = document.getElementById(
-              "agent-review-tools",
-            ) as HTMLDetailsElement | null;
-            if (tools) tools.open = true;
-          });
-          return;
-        }
-        const capture = await prepareReview(kind, existing.length === 0);
+        const capture = await prepareReview(kind);
         if (capture.text !== selected.source)
           throw new ApiError("MARKDOWN_CONFLICT");
-        const actions = existing.length
-          ? existing.map((lock) => ({ action: "unlock" as const, id: lock.id }))
-          : [
-              {
-                action: "lock" as const,
-                revision: capture.revision,
-                ranges: selected.ranges,
-              },
-            ];
-        for (const action of actions) {
-          validateReview(capture);
-          const data = await client.annotate(capture.projectId, kind, action);
-          if (documentBufferFor(kind) === capture.session)
-            annotated(kind, data);
-        }
+        validateReview(capture);
+        const data = await client.annotate(capture.projectId, kind, {
+          action: "lockBlocks",
+          revision: capture.revision,
+          ranges: selected.ranges,
+          locked: locked ?? !selectionLocked(kind),
+        });
+        if (documentBufferFor(kind) === capture.session) annotated(kind, data);
       })
       .catch(notice.report);
   }
@@ -1664,7 +1650,20 @@ export function MarkdownWorkspace({
                             pane.right.tab === "agent" && pane.visible("right")
                           }
                           composition={composition}
-                          contextLabel={`${(agentAttachment?.kind ?? activeKind()) === "outline" ? t.writingOutline : t.manuscript} · ${agentExcerpt !== null ? `${t.agentSelectionContext}: ${agentExcerpt}` : t.agentDocumentContext}`}
+                          documentLabel={
+                            (agentAttachment?.kind ?? activeKind()) ===
+                            "outline"
+                              ? t.writingOutline
+                              : t.manuscript
+                          }
+                          quote={agentExcerpt}
+                          pendingComments={
+                            annotations[
+                              agentAttachment?.kind ?? activeKind()
+                            ].comments.filter(
+                              (comment) => comment.status === "open",
+                            ).length
+                          }
                           clearSelection={
                             agentAttachment
                               ? () => setAgentAttachment(null)
@@ -1709,13 +1708,14 @@ export function MarkdownWorkspace({
                               owner.text !== owner.project.text
                             )
                               throw new ApiError("MARKDOWN_CONFLICT");
-                            flushSync(() =>
+                            flushSync(() => {
+                              if (pane.narrow) pane.collapse("right");
                               setView(
                                 context.kind === "outline"
                                   ? "outline"
                                   : "manuscript",
-                              ),
-                            );
+                              );
+                            });
                             const target =
                               context.kind === "outline"
                                 ? outlineEditor.current
@@ -2015,13 +2015,17 @@ export function MarkdownWorkspace({
                             resolve,
                           )
                         }
-                        lock={(ranges, source) =>
-                          toggleLock("outline", {
-                            ranges,
-                            range: ranges[0]!,
-                            source,
-                            explicit: false,
-                          })
+                        lock={(ranges, source, locked) =>
+                          toggleLock(
+                            "outline",
+                            {
+                              ranges,
+                              range: ranges[0]!,
+                              source,
+                              explicit: false,
+                            },
+                            locked,
+                          )
                         }
                         scope="outline"
                         autofocus={false}
@@ -2080,13 +2084,17 @@ export function MarkdownWorkspace({
                             resolve,
                           )
                         }
-                        lock={(ranges, source) =>
-                          toggleLock("manuscript", {
-                            ranges,
-                            range: ranges[0]!,
-                            source,
-                            explicit: false,
-                          })
+                        lock={(ranges, source, locked) =>
+                          toggleLock(
+                            "manuscript",
+                            {
+                              ranges,
+                              range: ranges[0]!,
+                              source,
+                              explicit: false,
+                            },
+                            locked,
+                          )
                         }
                         t={t}
                         composition={composition}

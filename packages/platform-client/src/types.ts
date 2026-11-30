@@ -83,6 +83,12 @@ export type { AgentEngine } from "@scenesparrow/contracts";
 import type { AgentEngine } from "@scenesparrow/contracts";
 
 export interface ExternalWritingClient {
+  /** Web-only access to allowlisted outbound application text. */
+  requestDetails?(
+    projectId: string,
+    sessionId: string,
+    turnId: string,
+  ): Promise<import("@scenesparrow/contracts").AgentRequestDetails>;
   history?(
     projectId: string,
   ): Promise<import("@scenesparrow/contracts").AgentConversationHistory>;

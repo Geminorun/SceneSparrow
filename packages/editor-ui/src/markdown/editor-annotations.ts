@@ -91,3 +91,50 @@ export function commentSpans(
     return from < to ? [{ from, to }] : [];
   });
 }
+
+/** Remove list containers only when their last selected item disappears. */
+export function blockDeletion(doc: Node, source: string, indices: number[]) {
+  const blocks = editorBlocks(doc, source);
+  const chosen = new Set(indices.map((index) => blocks[index]?.position.start));
+  const ranges: { from: number; to: number }[] = [];
+  function visit(node: Node, pos: number): boolean {
+    if (node.type.name !== "doc" && chosen.has(pos)) return true;
+    if (
+      node.type.name !== "doc" &&
+      node.type.name !== "bulletList" &&
+      node.type.name !== "orderedList" &&
+      node.type.name !== "listItem"
+    )
+      return false;
+    const children: { node: Node; pos: number; removed: boolean }[] = [];
+    node.forEach((child, offset) => {
+      const start = pos + (node.type.name === "doc" ? 0 : 1) + offset;
+      children.push({ node: child, pos: start, removed: visit(child, start) });
+    });
+    const list =
+      node.type.name === "bulletList" || node.type.name === "orderedList";
+    if (list && children.every((child) => child.removed)) return true;
+    for (const child of children)
+      if (child.removed)
+        ranges.push({ from: child.pos, to: child.pos + child.node.nodeSize });
+    return false;
+  }
+  visit(doc, 0);
+  const roots = ranges.filter(
+    (range) =>
+      !ranges.some(
+        (parent) =>
+          parent !== range &&
+          parent.from <= range.from &&
+          parent.to >= range.to,
+      ),
+  );
+  const count = blocks.filter(({ position }) =>
+    roots.some(
+      (range) =>
+        position.start >= range.from &&
+        position.start + position.size <= range.to,
+    ),
+  ).length;
+  return { ranges: roots.sort((a, b) => b.from - a.from), count };
+}

@@ -54,6 +54,23 @@ pub trait AgentDocuments: Send + Sync {
     fn save_conversation(&self, _view: &AgentSession) -> Result<()> {
         Ok(())
     }
+    fn save_request(
+        &self,
+        _project: &str,
+        _session: &str,
+        _turn: &str,
+        _payload: &AgentRequestPayload,
+    ) -> Result<()> {
+        Ok(())
+    }
+    fn load_request(
+        &self,
+        _project: &str,
+        _session: &str,
+        _turn: &str,
+    ) -> Result<Option<AgentRequestPayload>> {
+        Ok(None)
+    }
     fn select_conversation(&self, _project: &str, _id: Option<&str>) -> Result<()> {
         Ok(())
     }
@@ -65,6 +82,7 @@ pub struct AgentHistory {
     pub replacement: Option<String>,
 }
 pub struct AgentInput {
+    pub capture_request: bool,
     pub history: Vec<AgentHistory>,
     pub engine_id: String,
     pub model_id: String,
@@ -75,6 +93,8 @@ pub struct AgentInput {
     pub text: String,
 }
 pub enum AgentDelta {
+    /// Internal allowlisted payload; never publish through the event stream.
+    Request(AgentRequestPayload),
     Text(String),
     Progress(String),
 }
@@ -201,6 +221,7 @@ fn session<'a>(
 fn event(t: &Turn, s: &AgentSession, delta: AgentDelta) -> AgentEvent {
     let sequence = t.events.len() as i64 + 1;
     match delta {
+        AgentDelta::Request(_) => unreachable!("request capture is not an SSE event"),
         AgentDelta::Text(text) => AgentEvent::Text {
             sequence,
             project_id: s.project_id.clone(),
@@ -319,6 +340,7 @@ impl AgentSessions {
                     view.proposal = None;
                 }
                 let request = AgentSendTurn {
+                    capture_request: None,
                     request_id: view.request_id.clone(),
                     instruction: view.instruction.clone(),
                     attachment: view.attachment.clone(),
@@ -611,6 +633,26 @@ impl AgentSessions {
         }
         Ok(s.snapshot())
     }
+    pub fn request_details(
+        &self,
+        project: &str,
+        id: &str,
+        turn: &str,
+    ) -> Result<AgentRequestDetails> {
+        let view = self.read(project, id)?;
+        let saved = view
+            .turns
+            .iter()
+            .find(|t| t.id == turn)
+            .ok_or("AGENT_TURN_NOT_FOUND")?;
+        Ok(AgentRequestDetails {
+            project_id: project.into(),
+            session_id: id.into(),
+            turn_id: turn.into(),
+            status: saved.status.clone(),
+            request: self.documents.load_request(project, id, turn)?,
+        })
+    }
     pub fn start(
         &self,
         project: &str,
@@ -628,7 +670,10 @@ impl AgentSessions {
             .iter()
             .find(|t| t.request.request_id == request.request_id)
         {
-            return if t.request == request {
+            // Capture preferences never change a paid request's identity, including after restart.
+            return if t.request.instruction == request.instruction
+                && t.request.attachment == request.attachment
+            {
                 Ok((t.view.clone(), None))
             } else {
                 Err("AGENT_REQUEST_CONFLICT")
@@ -708,6 +753,7 @@ impl AgentSessions {
         let cancelled = Arc::new(AtomicBool::new(false));
         let dispatch = AgentDispatch {
             input: AgentInput {
+                capture_request: request.capture_request == Some(true),
                 history: {
                     let mut history: Vec<_> = s
                         .turns
@@ -867,10 +913,24 @@ impl AgentSessions {
             .iter_mut()
             .find(|t| t.view.id == turn)
             .ok_or("AGENT_TURN_NOT_FOUND")?;
+        if let AgentDelta::Request(payload) = &delta {
+            // Optional diagnostics must never affect an already written provider request.
+            if t.request.capture_request == Some(true)
+                && payload.engine_id == s.view.engine_id
+                && payload.model_id == s.view.model_id
+                && matches!(payload.engine_id.as_str(), "codex" | "deepseek")
+                && valid_text(&payload.text, 512 * 1024)
+                && valid_text(&payload.instructions, 16 * 1024)
+            {
+                let _ = self.documents.save_request(project, id, turn, payload);
+            }
+            return Ok(());
+        }
         if t.view.status != AgentTurnStatus::Running {
             return Err("AGENT_TURN_SETTLED");
         }
         let text = match &delta {
+            AgentDelta::Request(_) => unreachable!(),
             AgentDelta::Text(v) | AgentDelta::Progress(v) => v,
         };
         if !valid_text(text, MAX_OUTPUT_BYTES)
@@ -1242,6 +1302,7 @@ mod tests {
     }
     fn request() -> AgentSendTurn {
         AgentSendTurn {
+            capture_request: None,
             request_id: "turn".into(),
             instruction: "Question".into(),
             attachment: AgentAttachment {

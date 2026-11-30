@@ -157,3 +157,68 @@ test("AWR-AC02: source comments highlight only anchored text through Markdown ma
     null,
   );
 });
+
+test("MAI-AC01: blank nested items reopen and deletion preserves sibling markup bytes", async () => {
+  const source =
+    "\ufeff# 中文标题\r\n\r\n* **父项**\r\n\r\n  *\r\n  * *保留*\r\n* 兄弟\r\n\r\nTail\r\n";
+  const projection = projectSource(source);
+  assert.ok(projection);
+  assert.equal(sourceFromEditor(projection, projection.document), source);
+  const doc = structuredClone(projection.document);
+  doc.content[1].content[0].content[1].content.splice(0, 1);
+  const deleted = sourceFromEditor(projection, doc);
+  assert.ok(projectSource(deleted));
+  const blank = structuredClone(projection.document);
+  blank.content[1].content[0].content[1].content[0].content[0].content = [];
+  const blankSource = sourceFromEditor(projection, blank);
+  assert.ok(projectSource(blankSource));
+  assert.equal(
+    projectSource(blankSource).document.content[1].content[0].content[1].content
+      .length,
+    2,
+  );
+  assert.match(deleted, /\* \*保留\*/);
+  assert.match(deleted, /\* 兄弟/);
+  const emptyParent = projectSource("-\n  - Child\n- Sibling");
+  assert.ok(emptyParent);
+  assert.equal(
+    emptyParent.document.content[0].content[0].content[0].content.length,
+    0,
+  );
+  assert.equal(
+    sourceFromEditor(emptyParent, emptyParent.document),
+    "-\n  - Child\n- Sibling",
+  );
+  const reopened = projectSource(deleted);
+  assert.equal(sourceFromEditor(reopened, reopened.document), deleted);
+});
+
+test("MAI-AC01: selected nested parent deletion counts its complete subtree and prunes empty containers", async () => {
+  const { createRequire } = await import("node:module");
+  const require = createRequire(
+    new URL("../../packages/editor-ui/package.json", import.meta.url),
+  );
+  const { Node, Schema } = require("@tiptap/pm/model");
+  const { blockDeletion } =
+    await import("../../packages/editor-ui/src/markdown/editor-annotations.ts");
+  const schema = new Schema({
+    nodes: {
+      doc: { content: "block+" },
+      paragraph: { group: "block", content: "text*" },
+      bulletList: { group: "block", content: "listItem+" },
+      listItem: { content: "paragraph bulletList*" },
+      text: { group: "inline" },
+    },
+  });
+  const source = "- Parent\n  - Child\n    - Grandchild\n- Sibling";
+  const doc = Node.fromJSON(schema, projectSource(source).document);
+  const parent = blockDeletion(doc, source, [0]);
+  assert.equal(parent.count, 3);
+  assert.equal(parent.ranges.length, 1);
+  const child = blockDeletion(doc, source, [1]);
+  assert.equal(child.count, 2);
+  assert.equal(child.ranges.length, 1);
+  const all = blockDeletion(doc, source, [0, 3]);
+  assert.equal(all.count, 4);
+  assert.deepEqual(all.ranges, [{ from: 0, to: doc.content.size }]);
+});

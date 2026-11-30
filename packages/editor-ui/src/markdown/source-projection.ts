@@ -67,13 +67,11 @@ function safe(node: MarkdownNode, depth = 0): boolean {
         children.every(
           (item) =>
             item.checked == null &&
-            item.children?.[0]?.type === "paragraph" &&
-            safe(item.children![0]!, depth) &&
-            item
-              .children!.slice(1)
-              .every(
-                (child) => child.type === "list" && safe(child, depth + 1),
-              ),
+            item.children!.every((child, index) =>
+              index === 0 && child.type === "paragraph"
+                ? safe(child, depth)
+                : child.type === "list" && safe(child, depth + 1),
+            ),
         )
       );
     default:
@@ -116,7 +114,16 @@ function readProjection(source: string): SourceProjection | null {
       }
       if (ast.type === "list" || ast.type === "listItem")
         ast.children?.forEach((child: any, index: number) =>
-          identify(child, projected.content![index]!),
+          identify(
+            child,
+            projected.content![
+              index +
+                (ast.type === "listItem" &&
+                ast.children[0]?.type !== "paragraph"
+                  ? 1
+                  : 0)
+            ]!,
+          ),
         );
     }
     identify(node, projected);
@@ -206,7 +213,10 @@ export function sourceBlocks(source: string): SourceBlock[] {
       while (headings.at(-1) && headings.at(-1)!.depth >= node.depth)
         headings.pop();
     }
-    const itemLead = node.type === "listItem" ? node.children[0] : undefined;
+    const itemLead =
+      node.type === "listItem" && node.children[0]?.type === "paragraph"
+        ? node.children[0]
+        : undefined;
     const itemIdentity = itemLead
       ? `item:${source.slice(itemLead.position.start.offset + bom, itemLead.position.end.offset + bom)}`
       : "item:";
@@ -282,7 +292,15 @@ function preserveItems(
     }
     if (ast.type === "list" || ast.type === "listItem")
       ast.children?.forEach((child: any, index: number) =>
-        walk(child, current.content![index]!),
+        walk(
+          child,
+          current.content![
+            index +
+              (ast.type === "listItem" && ast.children[0]?.type !== "paragraph"
+                ? 1
+                : 0)
+          ]!,
+        ),
       );
   }
   if (ast) walk(ast, node);

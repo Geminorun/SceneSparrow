@@ -354,6 +354,7 @@ impl MarkdownProjects {
             let native_session = Uuid::new_v4().to_string();
             let output = agent.run(
                 AgentInput {
+                    capture_request: false,
                     history: vec![],
                     engine_id: request.engine_id,
                     model_id: request.model_id,

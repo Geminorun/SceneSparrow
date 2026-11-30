@@ -145,6 +145,8 @@ export function createHttpClient(baseUrl = "/api"): PlatformClient {
     `/v1/markdown-projects/${encodeURIComponent(projectId)}/agent/sessions${sessionId ? `/${encodeURIComponent(sessionId)}` : ""}${turnId ? `/turns/${encodeURIComponent(turnId)}` : ""}`;
   return {
     agent: {
+      requestDetails: (project, session, turn) =>
+        request(`${agentPath(project, session, turn)}/request`),
       history: (project) => request(agentPath(project)),
       conversationAction: (project, session, body) =>
         request(agentPath(project, session), body),

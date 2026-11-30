@@ -63,6 +63,10 @@ where
             post(apply),
         )
         .route(
+            "/v1/markdown-projects/{project}/agent/sessions/{session}/turns/{turn}/request",
+            get(request_details),
+        )
+        .route(
             "/v1/markdown-projects/{project}/agent/sessions/{session}/turns/{turn}/events",
             get(events),
         )
@@ -138,6 +142,12 @@ async fn read(
     Path((project, session)): Path<(String, String)>,
 ) -> Response {
     execute(state, move |s| s.read(&project, &session)).await
+}
+async fn request_details(
+    State(state): State<Arc<AgentState>>,
+    Path((project, session, turn)): Path<(String, String, String)>,
+) -> Response {
+    execute(state, move |s| s.request_details(&project, &session, &turn)).await
 }
 async fn close(
     State(state): State<Arc<AgentState>>,

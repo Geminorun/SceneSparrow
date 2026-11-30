@@ -142,6 +142,8 @@ export function serializeMarkdown(
       if (depth) {
         const parent = stack[depth - 1]?.children.at(-1);
         if (!parent) throw Error("DOCUMENT_INVALID");
+        // An empty item cannot interrupt its parent's paragraph in CommonMark.
+        if (!children.length) parent.spread = true;
         parent.children.push(list);
       } else root.children.push(list);
       stack[depth] = list;

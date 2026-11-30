@@ -3691,6 +3691,20 @@
         {
           "type": "object",
           "additionalProperties": false,
+          "required": ["action", "revision", "ranges", "locked"],
+          "properties": {
+            "action": { "type": "string", "enum": ["lockBlocks"] },
+            "revision": { "type": "string" },
+            "ranges": {
+              "type": "array",
+              "items": { "$ref": "#/definitions/MarkdownRange" }
+            },
+            "locked": { "type": "boolean" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
           "required": ["action", "revision", "ranges"],
           "properties": {
             "action": {
@@ -4015,6 +4029,9 @@
         },
         "attachment": {
           "$ref": "#/definitions/AgentAttachment"
+        },
+        "captureRequest": {
+          "type": "boolean"
         }
       }
     },
@@ -4815,6 +4832,54 @@
       "properties": {
         "revision": {
           "type": "string"
+        }
+      }
+    },
+    "AgentRequestPayload": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["engineId", "modelId", "instructions", "text"],
+      "properties": {
+        "engineId": {
+          "type": "string"
+        },
+        "modelId": {
+          "type": "string"
+        },
+        "instructions": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      }
+    },
+    "AgentRequestDetails": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["projectId", "sessionId", "turnId", "status", "request"],
+      "properties": {
+        "projectId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/definitions/AgentTurnStatus"
+        },
+        "request": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/AgentRequestPayload"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       }
     }
