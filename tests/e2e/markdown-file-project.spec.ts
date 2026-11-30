@@ -449,9 +449,9 @@ async function mockWriting(
   });
   return submitted;
 }
-async function openGenerationMenu(page: Page) {
+async function openGenerationMenu(page: Page, label = "Add action") {
   if (!(await page.locator(".agent-add-menu").isVisible()))
-    await page.getByRole("button", { name: "Add action", exact: true }).click();
+    await page.getByRole("button", { name: label, exact: true }).click();
 }
 async function generateFromComposer(page: Page, kind: "outline" | "draft") {
   await openGenerationMenu(page);
@@ -676,7 +676,7 @@ test("WFW-AC03–04: in-flight adoption preserves newer input and pauses autosav
   );
 });
 
-test("WFW-AC04: model errors use the selected locale and retain the manuscript and outline", async ({
+test("@web-smoke WFW-AC04: model errors use the selected locale and retain the manuscript and outline", async ({
   page,
 }) => {
   await mockWriting(page, () => "# Outline\n\n- Opening");
@@ -690,6 +690,7 @@ test("WFW-AC04: model errors use the selected locale and retain the manuscript a
   await page
     .getByRole("combobox", { name: "Language", exact: true })
     .selectOption("zh-CN");
+  await openGenerationMenu(page, "添加操作");
   await page
     .getByRole("button", { name: "根据大纲写草稿", exact: true })
     .click();
