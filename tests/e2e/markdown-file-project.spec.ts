@@ -2377,7 +2377,7 @@ test("MAI-AC01–03: block gestures, subtree delete/undo, legacy unlock and real
 });
 
 for (const kind of ["manuscript", "outline"] as const) {
-  test(`MAI-AC01: ${kind} empty nested items save/reopen and whole-block keyboard deletion has one undo`, async ({
+  test(`@web-smoke MAI-AC01: ${kind} empty nested items save/reopen and whole-block keyboard deletion has one undo`, async ({
     page,
   }) => {
     await page.goto("/");
@@ -2389,8 +2389,6 @@ for (const kind of ["manuscript", "outline"] as const) {
     await page.request.post(path, {
       data: { revision: initial.revision, text: raw },
     });
-    await page.reload();
-    if (kind === "outline") await outlineTab(page);
     const target = kind === "outline" ? outlineEditor(page) : editor(page);
     const canvas = page.locator(
       kind === "outline"
@@ -2398,25 +2396,48 @@ for (const kind of ["manuscript", "outline"] as const) {
         : ".document-layout .markdown-editor-shell",
     );
     const handles = canvas.locator(".markdown-block-controls button");
+    async function reopen() {
+      await page.reload();
+      if (kind === "outline") {
+        await expect(target).toBeAttached();
+        // Let the mounted, hidden outline go through its gutter measurement.
+        await target.evaluate(
+          () =>
+            new Promise<void>((resolve) => {
+              requestAnimationFrame(() =>
+                requestAnimationFrame(() => resolve()),
+              );
+            }),
+        );
+        await expect(handles).toHaveCount(0);
+        await outlineTab(page);
+      }
+    }
+    await reopen();
     await expect(target.locator("li")).toHaveCount(4);
     await expect(target.locator("li > p").nth(2)).toHaveText("");
-    await handles.nth(3).click({ force: true, modifiers: ["ControlOrMeta"] });
+    await handles.nth(3).click({ modifiers: ["ControlOrMeta"] });
+    await expect(target.locator("li").nth(2)).toHaveClass(
+      /markdown-selected-block/,
+    );
     await handles.nth(3).press("Backspace");
     await expect(target.locator("li")).toHaveCount(3);
     await page.keyboard.press("ControlOrMeta+z");
     await expect(target.locator("li")).toHaveCount(4);
     await save(page);
-    await page.reload();
-    if (kind === "outline") await outlineTab(page);
+    await reopen();
     await expect(target.locator("li")).toHaveCount(4);
-    await handles.nth(1).click({ force: true, modifiers: ["ControlOrMeta"] });
+    await handles.nth(1).click({ modifiers: ["ControlOrMeta"] });
+    await expect(target.locator("li").first()).toHaveClass(
+      /markdown-selected-block/,
+    );
     await handles.nth(1).press("Delete");
     await expect(target.locator("li")).toHaveText(["Sibling"]);
     await expect(target.locator("h1")).toHaveText("保留标题");
     await expect(target).toContainText("原文尾段。");
     await page.keyboard.press("ControlOrMeta+z");
     await expect(target.locator("li")).toHaveCount(4);
-    await handles.first().click({ force: true, modifiers: ["ControlOrMeta"] });
+    await handles.first().click({ modifiers: ["ControlOrMeta"] });
     await handles.first().press("Delete");
     await expect(target.locator("h1")).toHaveCount(0);
     await page.keyboard.press("ControlOrMeta+z");
@@ -2828,7 +2849,7 @@ test.describe("touch command menus", () => {
   });
 });
 
-test("WWP-AC09: both documents toggle one full gutter block and unlock individually after Lock all", async ({
+test("@web-smoke WWP-AC09: both documents toggle one full gutter block and unlock individually after Lock all", async ({
   page,
 }) => {
   await page.goto("/");
@@ -2851,7 +2872,7 @@ test("WWP-AC09: both documents toggle one full gutter block and unlock individua
     const target = kind === "outline" ? outlineEditor(page) : editor(page);
     const canvas = target.locator("..").locator("..");
     const handles = canvas.locator(".markdown-block-controls button");
-    await handles.first().click({ force: true });
+    await handles.first().click();
     await expect(target.locator(".markdown-locked-block")).toHaveCount(1);
     await expect(page.locator(".markdown-block-selection-summary")).toHaveCount(
       0,
@@ -2862,12 +2883,30 @@ test("WWP-AC09: both documents toggle one full gutter block and unlock individua
     await handles.first().focus();
     await handles.first().press("Enter");
     await expect(target.locator(".markdown-locked-block")).toHaveCount(0);
+    await target.evaluate((node) => {
+      const observer = new MutationObserver(() => {
+        if (node.querySelectorAll(".markdown-locked-block").length !== 3)
+          return;
+        observer.disconnect();
+        const shell = node.closest(".markdown-editor-shell")!;
+        shell.setAttribute(
+          "data-lock-all-gutter-count",
+          String(shell.querySelectorAll(".markdown-lock-marker").length),
+        );
+      });
+      observer.observe(node, {
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["class"],
+      });
+    });
     await page.locator(".document-menu > summary").click();
     await page
       .getByRole("button", { name: "Lock all blocks", exact: true })
       .click();
     await expect(target.locator(".markdown-locked-block")).toHaveCount(3);
-    await handles.nth(1).click({ force: true });
+    await expect(canvas).toHaveAttribute("data-lock-all-gutter-count", "3");
+    await handles.nth(1).click();
     await expect(target.locator(".markdown-locked-block")).toHaveCount(2);
     expect(
       (await annotationsFile(page, kind)).locks.flatMap(
@@ -2878,11 +2917,11 @@ test("WWP-AC09: both documents toggle one full gutter block and unlock individua
     await target.press("End");
     await target.pressSequentially(" editable");
     await expect(target).toContainText("First paragraph editable");
-    await handles.first().click({ modifiers: ["ControlOrMeta"], force: true });
+    await handles.first().click({ modifiers: ["ControlOrMeta"] });
     await expect(page.locator(".markdown-block-selection-summary")).toHaveCount(
       0,
     );
-    await handles.nth(2).click({ modifiers: ["Shift"], force: true });
+    await handles.nth(2).click({ modifiers: ["Shift"] });
     await expect(
       page.locator(".markdown-block-selection-summary"),
     ).toContainText("Selected blocks: 3");
