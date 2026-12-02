@@ -83,39 +83,11 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version-file: .node-version
       - id: identity
         run: |
           printf 'name=ghcr.io/%s/web\n' "${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
           printf 'runner_name=ghcr.io/%s/deepseek\n' "${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64
-          build-args: |
-            SCENESPARROW_BUILD_SHA=${{ github.sha }}
-          load: true
-          push: false
-          tags: scenesparrow-web:verified
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
-      - uses: docker/build-push-action@v6
-        with:
-          context: scripts/agent/deepseek
-          platforms: linux/amd64
-          load: true
-          push: false
-          tags: scenesparrow-dsh:verified
-          cache-from: type=gha,scope=deepseek
-          cache-to: type=gha,mode=max,scope=deepseek
-      - run: node scripts/web/container-smoke.mjs scenesparrow-web:verified
-      - run: node scripts/agent/check-deepseek-isolation.mjs
-        env:
-          SCENESPARROW_DSH_RUNNER_IMAGE: scenesparrow-dsh:verified
-      - run: node scripts/web/paired-smoke.mjs scenesparrow-web:verified scenesparrow-dsh:verified
+      - uses: ./.github/actions/verify-web-images
       - name: Revalidate tested release ref before publication
         if: needs.policy.outputs.should_publish == 'true'
         run: node scripts/release/policy.mjs
