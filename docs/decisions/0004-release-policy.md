@@ -18,20 +18,20 @@ directory `/srv/scenesparrow`, and existing project/appdata volumes and credenti
 configuration. The existing GitHub Environment name `web-production` is retained
 for compatibility. Release pushes, optional matching RC tags and stable tags all
 replace this instance and use its data; candidates are not isolated preproduction.
-PRs targeting main/release branches and main pushes run Foundation checks. This
-restores the pre-merge gate at the user's request after a browser test failure
-reached release integration. Local validation and root review remain required
-before merging. A task PR merged into a release branch triggers
-the deployment workflow once via its resulting release push. Manual dispatch
+Draft PRs targeting main/release branches and main pushes run fast Foundation
+checks. Ready PRs run full Foundation checks and test both Web release images on
+the candidate merge commit. Local validation and root review remain required
+before merging. A task PR merged into a release branch triggers the deployment
+workflow once via its resulting release push. Manual dispatch
 defaults to checks/build/smoke, including on main; explicit deploy requires a valid
 release branch, stable tag or RC tag.
 
 A Node-builtins helper enforces strict version/ref syntax, application version
 agreement, exact event checkout and freshly fetched remote refs before publishing
 and deployment. Stable tag commits must be on main history; RC tag commits must
-be on matching release history. The Web deployment workflow reuses Foundation
-checks, then runs final-container smoke before a single image publication;
-deployment consumes that image's immutable digest.
+be on matching release history. The Web deployment workflow reuses the full
+Foundation checks and the PR image verification action on the exact release
+commit before publication. Deployment consumes the tested images' immutable digests.
 Queued concurrency never cancels a running deployment. The existing pull-before-
 downtime, running-volume-owner refusal, offline backups, secret rotation and no
 automatic database rollback invariants remain.
@@ -40,14 +40,12 @@ All private pnpm packages and four Cargo crates share the application version.
 The `pnpm release:version` helper changes only these manifests/lock entries;
 protocol versions, schema identifiers, migrations and historical design versions
 remain independent. 1.0.0 is the initial application target, not accepted release
-evidence. Remote branch protections and settings are recommendations until
-configured explicitly; this policy does not create tags or change remote settings.
-PR protections should require the `foundation` status on main and release
-branches, with the branch up to date before merging. Foundation tests the PR merge
-commit using read-only repository permissions and no deployment secrets. It runs
-without path filters, including for draft PRs, and retains browser failure traces
-for seven days. Deployment jobs run only after a release push and cannot serve as
-PR checks. Configuring the workflow alone does not enforce branch protection.
+evidence. Use a GitHub ruleset to require the GitHub Actions `release-verify` check
+and an up-to-date base, starting with `release/1.0.0`. PR checks run without path filters
+using read-only repository permissions, and retain browser failure traces for
+seven days. The `release-verify` status appears on ready PRs and passes only
+after full checks and image verification. GitHub repository rules enforce the
+merge requirement. See [the rollout instructions](../web-deployment.md#required-pr-check).
 
 Operator configuration uses separate GitHub username/password secrets, rejecting
 an incomplete pair before SSH. A complete pair takes precedence over optional

@@ -165,11 +165,12 @@ avoid pointless repetition when nothing changed. Use fake providers for ordinary
 checks. A code review is not an independent human GitHub approval or proof of an
 untested OS/provider capability.
 
-PRs targeting main/release branches and main pushes run Foundation checks in
-addition to local validation and root review. Require a successful `foundation`
-status on the current PR merge commit before merging. The Web deployment workflow
-reuses the full checks before release-branch/tag deployment; manual dispatch also supports
-checks/build/smoke without deployment. See the [deployment runbook](web-deployment.md).
+Draft PRs targeting main/release branches and main pushes run fast Foundation
+checks. A ready PR must pass `release-verify` on its current merge commit, in
+addition to local validation and root review. The Web deployment workflow reuses
+the full checks and image smoke tests on the exact release-branch or tag commit.
+Manual dispatch also supports checks/build/smoke without deployment. See the
+[deployment runbook](web-deployment.md).
 
 Report findings with severity, file/location, concrete failure, expected behavior
 and an acceptance/test reference. Return blocking issues to the implementation

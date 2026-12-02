@@ -28,11 +28,12 @@ project/global configuration. Each deployment backs up that data before startup.
 1. Inspect repository status and preserve existing changes. Root alone manages
    branches and Git delivery during delegated implementation.
 2. Fetch the active release branch and create a focused task branch from it.
-3. Implement, validate locally and review; keep credentials and real projects out
-   of Git. PRs targeting main/release branches and main pushes run Foundation checks.
+3. Implement, validate locally and review. Keep credentials and real projects out
+   of Git. Draft PRs targeting main/release branches and main pushes run fast
+   Foundation checks.
 4. Open an English PR targeting `release/1.0.0` for the initial version. Include
-   relevant checks and unresolved limits. Wait for the `foundation` check to pass
-   on the current PR merge commit. Prefer squash merge for task PRs.
+   relevant checks and unresolved limits. Mark it ready for review and wait for
+   `release-verify` on the current PR merge commit. Prefer squash merge for task PRs.
 5. After merge, delete the task branch and start the next from the updated release.
 6. Once the version passes user acceptance, open a release PR into `main`. Preserve
    the accepted release history with a merge commit so optional RC tags remain
@@ -120,15 +121,15 @@ must not substitute for those mechanisms.
 
 ## Recommended GitHub settings
 
-These are recommendations, not configured or enforced server-side settings.
+Workflow files define the checks. A GitHub ruleset enforces them at merge time.
 Keep `main` as default; protect it and `release/*` against direct development,
 force pushes and deletion. Protect version tags against update/deletion as well;
 formal and RC tags are immutable. Require PRs and resolved conversations, with
-local validation and review evidence. Require the `foundation` status from
-`Foundation checks` on both main and release branches, with the branch up to date
-before merging. Deployment jobs run after merge and cannot serve as PR status
-checks. Do not bypass a failed or pending Foundation check. Use squash merging for task PRs and merge
-commits for release-to-main PRs. Delete merged task branches; retain the release branch while candidates,
+local validation and review evidence. Start by requiring the GitHub Actions
+`release-verify` status and an up-to-date base on `release/1.0.0`. See the
+[deployment runbook](web-deployment.md#required-pr-check) for rollout steps.
+Use squash merging for task PRs and merge commits for release-to-main PRs.
+Delete merged task branches; retain the release branch while candidates,
 acceptance or maintenance need it. With multiple maintainers, require independent
 human review; a sole maintainer should avoid an impossible approval requirement.
 Agents do not constitute independent human approval. Validate Windows/macOS at
@@ -137,7 +138,6 @@ relevant desktop milestones; Linux CI cannot certify them.
 The existing GitHub Environment name `web-production` remains for compatibility
 and represents the one shared deployment. Its branch/tag policies, if configured,
 must allow valid release branches, matching RC tags and stable version tags.
-This change does not install approval gates or alter remote settings.
 
 ## Versions, releases and maintenance
 
@@ -165,11 +165,12 @@ fix by reviewed PR into `release/1.1.0`. Keep version bumps consistent with each
 The [deployment runbook](web-deployment.md) and [ADR 0004](decisions/0004-release-policy.md)
 define allowed deployment refs. Release pushes and optional `v1.0.0-rc.1` tags
 deploy to the same instance as formal `v1.0.0`; candidates have the same access to
-real shared data. Full checks run once in the Web deployment workflow before each
-deployment. A task PR merged into a release branch triggers this deployment via
-the resulting release push. Before merge, Foundation checks test the PR merge
-commit without publishing or deploying. PRs and main pushes run all build, unit
-and integration checks plus `pnpm test:e2e:smoke` for file-backed Web writing. Use
-**Run workflow** on **Foundation checks** for the full browser suite without
-deployment. A manual run of **Private Web deployment** defaults to verification,
-with explicit deployment restricted to valid version refs.
+real shared data. Before merge, a ready PR runs full Foundation checks and both
+image smoke tests on its candidate merge commit. GitHub cancels superseded PR runs
+when the branch is updated. Draft PRs and main pushes run build, unit and integration
+checks plus `pnpm test:e2e:smoke` for file-backed Web writing. A task PR merge
+into a release branch triggers the Web deployment workflow, which verifies
+the exact resulting release commit before publication. Use **Run workflow** on
+**Foundation checks** for the full browser suite alone or **Private Web deployment**
+for full checks and image smoke. The latter defaults to verification and restricts
+explicit deployment to valid version refs.
