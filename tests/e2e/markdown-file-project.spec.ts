@@ -2849,7 +2849,7 @@ test.describe("touch command menus", () => {
   });
 });
 
-test("WWP-AC09: both documents toggle one full gutter block and unlock individually after Lock all", async ({
+test("@web-smoke WWP-AC09: both documents toggle one full gutter block and unlock individually after Lock all", async ({
   page,
 }) => {
   await page.goto("/");
@@ -2872,7 +2872,7 @@ test("WWP-AC09: both documents toggle one full gutter block and unlock individua
     const target = kind === "outline" ? outlineEditor(page) : editor(page);
     const canvas = target.locator("..").locator("..");
     const handles = canvas.locator(".markdown-block-controls button");
-    await handles.first().click({ force: true });
+    await handles.first().click();
     await expect(target.locator(".markdown-locked-block")).toHaveCount(1);
     await expect(page.locator(".markdown-block-selection-summary")).toHaveCount(
       0,
@@ -2883,12 +2883,30 @@ test("WWP-AC09: both documents toggle one full gutter block and unlock individua
     await handles.first().focus();
     await handles.first().press("Enter");
     await expect(target.locator(".markdown-locked-block")).toHaveCount(0);
+    await target.evaluate((node) => {
+      const observer = new MutationObserver(() => {
+        if (node.querySelectorAll(".markdown-locked-block").length !== 3)
+          return;
+        observer.disconnect();
+        const shell = node.closest(".markdown-editor-shell")!;
+        shell.setAttribute(
+          "data-lock-all-gutter-count",
+          String(shell.querySelectorAll(".markdown-lock-marker").length),
+        );
+      });
+      observer.observe(node, {
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["class"],
+      });
+    });
     await page.locator(".document-menu > summary").click();
     await page
       .getByRole("button", { name: "Lock all blocks", exact: true })
       .click();
     await expect(target.locator(".markdown-locked-block")).toHaveCount(3);
-    await handles.nth(1).click({ force: true });
+    await expect(canvas).toHaveAttribute("data-lock-all-gutter-count", "3");
+    await handles.nth(1).click();
     await expect(target.locator(".markdown-locked-block")).toHaveCount(2);
     expect(
       (await annotationsFile(page, kind)).locks.flatMap(
@@ -2899,11 +2917,11 @@ test("WWP-AC09: both documents toggle one full gutter block and unlock individua
     await target.press("End");
     await target.pressSequentially(" editable");
     await expect(target).toContainText("First paragraph editable");
-    await handles.first().click({ modifiers: ["ControlOrMeta"], force: true });
+    await handles.first().click({ modifiers: ["ControlOrMeta"] });
     await expect(page.locator(".markdown-block-selection-summary")).toHaveCount(
       0,
     );
-    await handles.nth(2).click({ modifiers: ["Shift"], force: true });
+    await handles.nth(2).click({ modifiers: ["Shift"] });
     await expect(
       page.locator(".markdown-block-selection-summary"),
     ).toContainText("Selected blocks: 3");

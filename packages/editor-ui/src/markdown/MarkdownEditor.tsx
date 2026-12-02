@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { EditorContent, useEditor } from "@tiptap/react";
 import { Extension, type Editor } from "@tiptap/core";
 import type { Node as ProseMirrorNode } from "@tiptap/pm/model";
@@ -29,6 +29,17 @@ import {
   commentSpans,
   blockDeletion,
 } from "./editor-annotations";
+
+function lockRanges(source: string, annotations?: MarkdownAnnotations) {
+  return (
+    annotations?.locks.flatMap(({ anchors }) =>
+      anchors.flatMap((anchor) => {
+        const range = anchorRange(source, anchor);
+        return range ? [range] : [];
+      }),
+    ) ?? []
+  );
+}
 
 export function MarkdownEditor({
   projection,
@@ -79,12 +90,22 @@ export function MarkdownEditor({
       top: number;
       height: number;
       index: number;
-      locked: boolean;
       quote: string;
       range: MarkdownRange;
       source: string;
     }[]
   >([]);
+  const controls = useMemo(() => {
+    if (!gutter.length) return [];
+    const ranges = lockRanges(gutter[0]!.source, annotations);
+    return gutter.map((block) => ({
+      ...block,
+      locked: ranges.some(
+        ({ start, end }) =>
+          start <= block.range.start && end >= block.range.end,
+      ),
+    }));
+  }, [gutter, annotations]);
   const [blockSelection, setBlockSelection] = useState<{
     source: string;
     indices: number[];
@@ -185,13 +206,7 @@ export function MarkdownEditor({
                 const source = serialize(state.doc);
                 const blocks = editorBlocks(state.doc, source);
                 const decorations: Decoration[] = [];
-                const lockedRanges =
-                  annotationsRef.current?.locks.flatMap((lock) =>
-                    lock.anchors.flatMap((anchor) => {
-                      const range = anchorRange(source, anchor);
-                      return range ? [range] : [];
-                    }),
-                  ) ?? [];
+                const lockedRanges = lockRanges(source, annotationsRef.current);
                 for (const [index, { block, position }] of blocks.entries()) {
                   const locked = lockedRanges.some(
                     ({ start, end }) =>
@@ -734,7 +749,6 @@ export function MarkdownEditor({
                 top: box.top - origin.top,
                 height: box.height,
                 index,
-                locked: dom.classList.contains("markdown-locked-block"),
                 quote: source.slice(block.start, block.end),
                 source,
                 range: {
@@ -869,7 +883,7 @@ export function MarkdownEditor({
         </div>
       )}
       {lock &&
-        gutter.map((block) => (
+        controls.map((block) => (
           <div
             key={block.index}
             className={`markdown-block-controls${block.locked ? " is-locked" : ""}${block.index === hoveredBlock ? " is-hovered" : ""}`}
