@@ -1412,6 +1412,7 @@ mod tests {
             request_id: "turn".into(),
             instruction: "Question".into(),
             attachment: AgentAttachment {
+                question_id: None,
                 research: None,
                 kind: MarkdownDocumentKind::Manuscript,
                 revision: Some("saved".into()),

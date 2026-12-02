@@ -10,6 +10,7 @@ const composer = (page: Page) =>
   page.getByRole("textbox", { name: "Message to Agent" });
 async function fixture(page: Page, batchPreview = false) {
   const sessions = new Map<string, AgentSession>();
+  const reads: string[] = [];
   const current = new Map<string, string | null>();
   const requests = new Map<
     string,
@@ -77,7 +78,24 @@ async function fixture(page: Page, batchPreview = false) {
               .filter((s) => s.projectId === projectId)
               .sort((a, b) => b.updatedAt - a.updatedAt)
               .map(
-                ({ id, projectId, title, engineId, modelId, updatedAt }) => ({
+                ({
+                  id,
+                  projectId,
+                  title,
+                  engineId,
+                  modelId,
+                  updatedAt,
+                  turns,
+                }) => ({
+                  questionIds: [
+                    ...new Set(
+                      turns.flatMap((t) =>
+                        t.attachment.questionId
+                          ? [t.attachment.questionId]
+                          : [],
+                      ),
+                    ),
+                  ],
                   id,
                   projectId,
                   title,
@@ -109,7 +127,10 @@ async function fixture(page: Page, batchPreview = false) {
         return route.fulfill({ contentType: "application/json", json: null });
       }
       const session = sessions.get(id)!;
-      if (!turnId && !body) return route.fulfill({ json: session });
+      if (!turnId && !body) {
+        reads.push(id);
+        return route.fulfill({ json: session });
+      }
       if (body?.action) {
         if (body.action === "open") current.set(projectId!, id);
         if (body.action === "rename") session.title = body.value;
@@ -141,14 +162,14 @@ async function fixture(page: Page, batchPreview = false) {
         };
         if (body.attachment.research)
           turn.context.research = { status: "pending", sources: [] };
-        if (batchPreview) {
+        if (batchPreview && !body.attachment.research) {
           const annotations = await (
             await page.request.get(
               `/api/v1/markdown-projects/${projectId}/documents/${turn.context.kind}/annotations`,
             )
           ).json();
           const comments = annotations.comments.filter(
-            (c: any) => c.status === "open",
+            (c: any) => c.status === "open" && !c.question,
           );
           const scopes = comments
             .filter(
@@ -302,7 +323,9 @@ async function fixture(page: Page, batchPreview = false) {
               ? "pending"
               : turn.instruction === "Unavailable search"
                 ? "unavailable"
-                : "complete",
+                : turn.instruction === "Wait for partial sources"
+                  ? "partial"
+                  : "complete",
           sources: ["Wait for source lookup", "Unavailable search"].includes(
             turn.instruction,
           )
@@ -325,16 +348,21 @@ async function fixture(page: Page, batchPreview = false) {
         };
       }
       if (
-        ["Wait in the original project", "Wait for source lookup"].includes(
-          turn.instruction,
-        )
+        [
+          "Wait in the original project",
+          "Wait for source lookup",
+          "Wait for partial sources",
+        ].includes(turn.instruction)
       )
         await new Promise<void>((resolve) => {
           held = resolve;
         });
       if (turn.status !== "cancelled") {
-        turn.status = "completed";
-        turn.reply = `Saved answer: ${turn.instruction}`;
+        turn.status =
+          turn.instruction === "Fail inference" ? "failed" : "completed";
+        turn.errorCode = turn.status === "failed" ? "AGENT_UNAVAILABLE" : null;
+        turn.reply =
+          turn.status === "failed" ? "" : `Saved answer: ${turn.instruction}`;
       }
       const events: unknown[] = [];
       if (
@@ -374,7 +402,7 @@ async function fixture(page: Page, batchPreview = false) {
         turnId,
         status: turn.status,
         reply: turn.reply,
-        errorCode: null,
+        errorCode: turn.errorCode,
       });
       await route.fulfill({
         contentType: "text/event-stream",
@@ -413,11 +441,45 @@ async function fixture(page: Page, batchPreview = false) {
   });
   return {
     sessions,
+    reads,
     submitted,
     applies,
     waiting: () => !!held,
     release: () => held?.(),
   };
+}
+async function saveQuestion(page: Page, text: string, passageText?: string) {
+  const editor = page.locator("#markdown-editor");
+  const passage = passageText
+    ? editor.locator("p").filter({ hasText: passageText }).first()
+    : editor.locator("p").first();
+  await passage.click();
+  await page.keyboard.press("Home");
+  await page.keyboard.press("Shift+End");
+  await page
+    .getByRole("toolbar", { name: "Selection actions" })
+    .getByRole("button", { name: "Ask", exact: true })
+    .click();
+  const dialog = page.getByRole("dialog", { name: "Question", exact: true });
+  await dialog
+    .getByRole("textbox", { name: "Question", exact: true })
+    .fill(text);
+  await dialog.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+}
+async function sendQuestions(page: Page) {
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+}
+async function chooseModel(page: Page, engineId: string, modelId: string) {
+  await page
+    .getByRole("button", { name: "Provider and model", exact: true })
+    .click();
+  const menu = page.getByRole("dialog", {
+    name: "Provider and model",
+    exact: true,
+  });
+  await menu.locator(`[role="tab"][data-engine-id="${engineId}"]`).click();
+  await menu.getByTitle(modelId, { exact: true }).click();
 }
 async function send(page: Page, instruction: string) {
   await composer(page).fill(instruction);
@@ -531,9 +593,12 @@ test("AWR-AC04/12 unified generation, chronological results, compact history and
   await expect(
     page.locator(".writing-view-switch button[aria-pressed=true]"),
   ).toHaveText("Manuscript");
-  await expect(page.locator(".markdown-draft")).toContainText(
+  await expect(page.locator("#markdown-editor")).toContainText(
     "Generated draft 中文",
   );
+  await expect(
+    page.getByText("Saved to manuscript.md", { exact: true }),
+  ).toBeVisible();
   await send(page, "Explain the generated draft");
   await expect(
     page.getByText("Saved answer: Explain the generated draft", {
@@ -623,6 +688,7 @@ test("MAI-AC05–06 / AWR-AC06/12 ordinary send captures the document notes and 
       ).toBe(true);
   }
   await page.reload();
+  await expect(page.locator("#markdown-editor")).toBeVisible();
   await page
     .locator(".writing-view-switch")
     .getByRole("button", { name: "Outline", exact: true })
@@ -639,9 +705,7 @@ test("MAI-AC05–06 / AWR-AC06/12 ordinary send captures the document notes and 
   const pendingOwner = [...state.sessions.values()][0]!;
   const pendingProposal = pendingOwner.turns[0]!.proposal;
   await composer(page).fill("Keep this unsent draft");
-  await page
-    .getByRole("combobox", { name: "Provider and model", exact: true })
-    .selectOption(JSON.stringify(["deepseek", "deepseek-v4-pro"]));
+  await chooseModel(page, "deepseek", "deepseek-v4-pro");
   await expect(composer(page)).toHaveValue("Keep this unsent draft");
   await expect(page.locator(".agent-batch-summary")).toHaveText(
     "2 applicable · 1 unresolved",
@@ -736,6 +800,7 @@ test("MAI-AC05–06 / AWR-AC06/12 ordinary send captures the document notes and 
   expect(partial.text).toContain("Second detail");
   expect(partial.text).toContain("The city wakes at dawn");
   await page.reload();
+  await expect(page.locator("#markdown-editor")).toBeVisible();
   await page
     .locator(".writing-view-switch")
     .getByRole("button", { name: "Outline", exact: true })
@@ -761,6 +826,7 @@ test("MAI-AC05–06 / AWR-AC06/12 ordinary send captures the document notes and 
   expect(live.text).toContain("The city wakes at dawn");
   expect(live.text).toContain("Locked ending");
   await page.reload();
+  await expect(page.locator("#markdown-editor")).toBeVisible();
   await page
     .getByRole("button", { name: "Open assistant", exact: true })
     .click();
@@ -802,29 +868,29 @@ test("AWR-AC08 Ask waits for a question, keeps research read-only, and restores 
     await page.request.get(`${path}/annotations`)
   ).json();
   await page.reload();
-  await editor.locator("p").first().click();
-  await page.keyboard.press("Home");
-  await page.keyboard.press("Shift+End");
-  await page
-    .getByRole("toolbar", { name: "Selection actions" })
-    .getByRole("button", { name: "Ask", exact: true })
-    .click();
-  await expect(composer(page)).toBeFocused();
+  await saveQuestion(page, "湖泊面积有何依据？");
   expect(state.submitted).toHaveLength(0);
-  await send(page, "湖泊面积有何依据？");
+  await sendQuestions(page);
   await expect(
     page.getByText("湖泊调查 · Project survey", { exact: true }),
   ).toBeVisible();
   const original = [...state.sessions.values()][0]!;
-  expect(original.turns[0]!.attachment.research).toBe(true);
-  expect(original.turns[0]!.attachment.selection?.quote).toBe(quote);
-  await expect(page.locator(".agent-turn-context")).toHaveText(
-    "Manuscript · Read-only research",
-  );
+  const researched = original.turns.find((turn) => turn.attachment.research)!;
+  expect(researched.attachment.selection?.quote).toBe(quote);
+  await expect(
+    page
+      .locator(".agent-turn-context")
+      .filter({ hasText: "Read-only research" })
+      .first(),
+  ).toHaveText("Manuscript · Read-only research");
   await expect(
     page.getByRole("button", { name: "Apply remaining", exact: true }),
   ).toHaveCount(0);
-  await send(page, "请用公开资料查证这句话的出处。");
+  await expect(
+    page.getByRole("button", { name: "Send", exact: true }),
+  ).toBeEnabled();
+  await saveQuestion(page, "请用公开资料查证这句话的出处。");
+  await sendQuestions(page);
   const citation = page.getByRole("link", {
     name: "Public lake survey · 公开调查",
     exact: true,
@@ -843,13 +909,22 @@ test("AWR-AC08 Ask waits for a question, keeps research read-only, and restores 
     .click();
   await openHistory(page);
   await page
-    .getByRole("button", { name: "湖泊面积有何依据？", exact: true })
+    .getByRole("button", {
+      name: "Revise the document according to its pending revision notes.",
+      exact: true,
+    })
     .click();
   await expect(citation).toBeVisible();
   expect(await (await page.request.get(path)).json()).toEqual(before);
-  expect(await (await page.request.get(`${path}/annotations`)).json()).toEqual(
-    annotations,
+  const after = await (await page.request.get(`${path}/annotations`)).json();
+  expect(after.comments.filter((c: any) => !c.question)).toEqual(
+    annotations.comments,
   );
+  expect(
+    after.comments
+      .filter((c: any) => c.question)
+      .every((c: any) => c.status === "resolved"),
+  ).toBe(true);
 });
 
 test("AWR-AC09 cancelled and unavailable research remain retryable with the captured quote", async ({
@@ -861,14 +936,8 @@ test("AWR-AC09 cancelled and unavailable research remain retryable with the capt
   await editor.fill("A selected lake claim.\n\nUnrelated document text.");
   await editor.press("Control+s");
   await expect(page.getByTestId("save-status")).toHaveText("Saved");
-  await editor.locator("p").first().click();
-  await page.keyboard.press("Home");
-  await page.keyboard.press("Shift+End");
-  await page
-    .getByRole("toolbar", { name: "Selection actions" })
-    .getByRole("button", { name: "Ask", exact: true })
-    .click();
-  await send(page, "Wait for source lookup");
+  await saveQuestion(page, "Wait for source lookup");
+  await sendQuestions(page);
   await expect.poll(state.waiting).toBe(true);
   await page.getByRole("button", { name: "Stop", exact: true }).click();
   await expect(page.locator(".agent-turn")).toHaveAttribute(
@@ -883,14 +952,20 @@ test("AWR-AC09 cancelled and unavailable research remain retryable with the capt
   await expect(page.locator(".agent-instruction")).toHaveText(
     "Wait for source lookup",
   );
-  await editor.locator("p").first().click();
-  await page.keyboard.press("Home");
-  await page.keyboard.press("Shift+End");
-  await page
-    .getByRole("toolbar", { name: "Selection actions" })
-    .getByRole("button", { name: "Ask", exact: true })
-    .click();
-  await send(page, "Unavailable search");
+  const projectId = new URL(page.url()).searchParams.get("project")!;
+  const path = `/api/v1/markdown-projects/${projectId}/documents/manuscript/annotations`;
+  const question = (await (await page.request.get(path)).json()).comments[0];
+  await page.request.post(path, {
+    data: {
+      action: "edit",
+      id: question.id,
+      revision: question.anchor.sourceRevision,
+      previousText: question.text,
+      text: "Unavailable search",
+    },
+  });
+  await page.reload();
+  await sendQuestions(page);
   await expect(page.locator(".agent-turn").last()).toContainText(
     "Public search is unavailable or not configured",
   );
@@ -901,7 +976,7 @@ test("AWR-AC09 cancelled and unavailable research remain retryable with the capt
   await page
     .locator(".agent-turn")
     .first()
-    .getByRole("button", { name: "Retry as a new turn", exact: true })
+    .getByRole("button", { name: "Retry", exact: true })
     .click();
   await expect
     .poll(() => [...state.sessions.values()][0]?.turns.length)
@@ -912,6 +987,235 @@ test("AWR-AC09 cancelled and unavailable research remain retryable with the capt
   await page.getByRole("button", { name: "Stop", exact: true }).click();
   state.release();
 });
+
+test("WWP-AC14 saved questions run in document order, retain failures and resist tab rerouting", async ({
+  page,
+}) => {
+  const state = await fixture(page, true);
+  await page.goto("/");
+  const editor = page.locator("#markdown-editor");
+  await editor.fill("First claim.\n\nSecond claim.\n\nRevision note.");
+  await editor.press("Control+s");
+  await expect(page.getByTestId("save-status")).toHaveText("Saved");
+  await saveQuestion(page, "Fail inference", "Second claim.");
+  await saveQuestion(page, "Wait for partial sources");
+  const projectId = new URL(page.url()).searchParams.get("project")!;
+  const path = `/api/v1/markdown-projects/${projectId}/documents/manuscript`;
+  const doc = await (await page.request.get(path)).json();
+  await page.request.post(`${path}/annotations`, {
+    data: {
+      action: "comment",
+      revision: doc.revision,
+      range: {
+        start: Buffer.byteLength("First claim.\n\nSecond claim.\n\n"),
+        end: Buffer.byteLength(doc.text),
+      },
+      text: "Improve the ending",
+    },
+  });
+  await page
+    .locator(".writing-view-switch")
+    .getByRole("button", { name: "Outline", exact: true })
+    .click();
+  await page.reload();
+  await page
+    .locator(".writing-view-switch")
+    .getByRole("button", { name: "Manuscript", exact: true })
+    .click();
+  await expect(
+    page.getByText("2 pending questions", { exact: true }),
+  ).toBeVisible();
+  // Blank Send still routes revision notes through the existing proposal path.
+  await sendQuestions(page);
+  await expect.poll(state.waiting).toBe(true);
+  await composer(page).fill("Keep this newer free-text draft");
+  await page
+    .locator(".writing-view-switch")
+    .getByRole("button", { name: "Outline", exact: true })
+    .click();
+  const outline = page.locator("#markdown-outline-editor");
+  await outline.fill("An unrelated outline.");
+  await outline.press("Control+s");
+  const outlineDoc = await (
+    await page.request.get(path.replace("manuscript", "outline"))
+  ).json();
+  await page.request.post(
+    `${path.replace("manuscript", "outline")}/annotations`,
+    {
+      data: {
+        action: "comment",
+        question: true,
+        revision: outlineDoc.revision,
+        range: { start: 0, end: Buffer.byteLength(outlineDoc.text) },
+        text: "Later outline question",
+      },
+    },
+  );
+  state.release();
+  await expect(
+    page.getByRole("button", { name: "Stop", exact: true }),
+  ).toHaveCount(0);
+  const turns = [...state.sessions.values()][0]!.turns;
+  expect(turns.map((t) => t.instruction)).toEqual([
+    "Revise the document according to its pending revision notes.",
+    "Wait for partial sources",
+    "Fail inference",
+  ]);
+  expect(turns.every((t) => t.context.kind === "manuscript")).toBe(true);
+  expect(
+    turns
+      .filter((t) => t.attachment.research)
+      .map((t) => t.attachment.selection!.quote),
+  ).toEqual(["First claim.", "Second claim."]);
+  expect(turns[0]!.context.batch!.comments.map((c) => c.text)).toEqual([
+    "Improve the ending",
+  ]);
+  await expect(composer(page)).toHaveValue("Keep this newer free-text draft");
+  await expect(page.locator(".agent-turn").nth(1)).toContainText(
+    "Partial sources. Some references or search results were unavailable.",
+  );
+  const after = await (await page.request.get(`${path}/annotations`)).json();
+  expect(
+    after.comments.find((c: any) => c.text === "Wait for partial sources")
+      .status,
+  ).toBe("resolved");
+  expect(
+    after.comments.find((c: any) => c.text === "Fail inference").status,
+  ).toBe("open");
+  expect((await (await page.request.get(path)).json()).text).toBe(doc.text);
+  await page.reload();
+  expect(
+    state.submitted.filter((s) => s.instruction === "Wait for partial sources"),
+  ).toHaveLength(1);
+  await page
+    .locator(".agent-turn")
+    .nth(1)
+    .getByRole("button", { name: "Show anchor", exact: true })
+    .click();
+  await expect(
+    page
+      .locator(".writing-view-switch")
+      .getByRole("button", { name: "Manuscript", exact: true }),
+  ).toHaveAttribute("aria-pressed", "true");
+});
+
+test("WWP-AC14 a lost question-close acknowledgment recovers the saved answer without another inference", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  await page.goto("/");
+  await send(page, "An unrelated conversation");
+  await expect(page.locator(".agent-turn")).toHaveAttribute(
+    "data-agent-status",
+    "completed",
+  );
+  const unrelated = [...state.sessions.keys()][0]!;
+  await page
+    .getByRole("button", { name: "New conversation", exact: true })
+    .click();
+  const editor = page.locator("#markdown-editor");
+  await editor.fill("A saved claim.");
+  await editor.press("Control+s");
+  await expect(page.getByTestId("save-status")).toHaveText("Saved");
+  await saveQuestion(page, "Unavailable search");
+  const projectId = new URL(page.url()).searchParams.get("project")!;
+  const path = `/api/v1/markdown-projects/${projectId}/documents/manuscript/annotations`;
+  let failClose = true,
+    holdClose = false;
+  let releaseClose: (() => void) | undefined;
+  await page.route(`**${path}`, async (route) => {
+    if (
+      route.request().method() === "POST" &&
+      route.request().postDataJSON().action === "answerQuestion" &&
+      failClose
+    ) {
+      failClose = false;
+      return route.fulfill({
+        status: 503,
+        json: { code: "MARKDOWN_STORAGE_UNAVAILABLE" },
+      });
+    }
+    if (
+      route.request().method() === "POST" &&
+      route.request().postDataJSON().action === "answerQuestion" &&
+      holdClose
+    ) {
+      const response = await route.fetch();
+      await new Promise<void>((resolve) => {
+        releaseClose = resolve;
+      });
+      return route.fulfill({ response });
+    }
+    return route.continue();
+  });
+  const before = state.reads.length;
+  await composer(page).fill("Also explain the wider context.");
+  await sendQuestions(page);
+  await expect(
+    page.getByRole("button", { name: "Stop", exact: true }),
+  ).toHaveCount(0);
+  expect(state.submitted.slice(1).map((t) => t.instruction)).toEqual([
+    "Unavailable search",
+    "Also explain the wider context.",
+  ]);
+  expect(state.reads.slice(before)).not.toContain(unrelated);
+  expect((await (await page.request.get(path)).json()).comments[0].status).toBe(
+    "open",
+  );
+  await page.reload();
+  await expect(
+    page.getByText("1 pending questions", { exact: true }),
+  ).toBeVisible();
+  holdClose = true;
+  await sendQuestions(page);
+  await expect.poll(() => !!releaseClose).toBe(true);
+  await saveQuestion(page, "A newer question saved during answer readback");
+  releaseClose!();
+  await expect(
+    page.getByRole("button", { name: "Stop", exact: true }),
+  ).toHaveCount(0);
+  await expect(
+    page.getByText("1 pending questions", { exact: true }),
+  ).toBeVisible();
+  await expect(page.locator(".markdown-comment-marker")).toHaveAttribute(
+    "aria-label",
+    /A newer question saved during answer readback/,
+  );
+  expect(
+    state.submitted.filter((t) => t.instruction === "Unavailable search"),
+  ).toHaveLength(1);
+  expect((await (await page.request.get(path)).json()).comments[0].status).toBe(
+    "resolved",
+  );
+});
+
+for (const action of ["Stop", "New conversation"] as const) {
+  test(`WWP-AC14 ${action} stops the captured question queue`, async ({
+    page,
+  }) => {
+    const state = await fixture(page);
+    await page.goto("/");
+    const editor = page.locator("#markdown-editor");
+    await editor.fill("First claim.\n\nSecond claim.");
+    await editor.press("Control+s");
+    await expect(page.getByTestId("save-status")).toHaveText("Saved");
+    await saveQuestion(page, "Keep this later question", "Second claim.");
+    await saveQuestion(page, "Wait for source lookup");
+    await sendQuestions(page);
+    await expect.poll(state.waiting).toBe(true);
+    await page.getByRole("button", { name: action, exact: true }).click();
+    state.release();
+    await expect(
+      page.getByRole("button", { name: "Stop", exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      page.getByText("2 pending questions", { exact: true }),
+    ).toBeVisible();
+    expect(state.submitted.map((t) => t.instruction)).toEqual([
+      "Wait for source lookup",
+    ]);
+  });
+}
 
 test("MAI-AC04: keyboard send shares guarded flow and preserves IME, newline and newer drafts", async ({
   page,
@@ -1065,12 +1369,9 @@ test("WWP-AC01 explicit drafting commands share generation while questions stay 
   await page.locator("#markdown-outline-editor").fill("# Plan\n\n- Opening");
   await composer(page).fill("嗯，那么根据大纲生成文稿吧。");
   await page.getByRole("button", { name: "Send", exact: true }).click();
-  const draft = page.getByRole("region", {
-    name: "Draft preview",
-    exact: true,
-  });
-  await expect(draft).toContainText("Generated draft 中文");
-  await page.screenshot({ path: "/tmp/wwp-draft-canvas-1280.png" });
+  await expect(page.locator("#markdown-editor")).toContainText(
+    "Generated draft 中文",
+  );
   expect(state.submitted).toHaveLength(0);
   let owner = [...state.sessions.values()][0]!;
   expect(owner.generations).toHaveLength(1);
@@ -1085,15 +1386,17 @@ test("WWP-AC01 explicit drafting commands share generation while questions stay 
       .locator(".writing-view-switch")
       .getByRole("button", { name: "Draft preview", exact: true }),
   ).toHaveCount(0);
-  await draft
-    .getByRole("button", { name: "Back to manuscript", exact: true })
+  await page
+    .locator(".writing-view-switch")
+    .getByRole("button", { name: "Outline", exact: true })
     .click();
-  await expect(page.locator("#markdown-editor")).toHaveText("");
   await page
     .locator(".agent-turn")
-    .getByRole("button", { name: "Draft preview", exact: true })
+    .getByRole("button", { name: "Open manuscript", exact: true })
     .click();
-  await expect(draft).toContainText("Generated draft 中文");
+  await expect(page.locator("#markdown-editor")).toContainText(
+    "Generated draft 中文",
+  );
   await send(page, "如何根据大纲生成文稿？");
   await expect.poll(() => state.submitted.length).toBe(1);
   await send(
@@ -1101,6 +1404,7 @@ test("WWP-AC01 explicit drafting commands share generation while questions stay 
     "The phrase “根据大纲生成文稿” appears in the instructions.",
   );
   await expect.poll(() => state.submitted.length).toBe(2);
+  page.once("dialog", (dialog) => dialog.accept());
   await send(page, "Please generate a manuscript from the outline.");
   await expect
     .poll(() => [...state.sessions.values()][0]!.generations.length)
@@ -1133,20 +1437,18 @@ test("WWP-AC02 model switching keeps the conversation and freezes accepted turns
     },
   );
   await page.reload();
-  const choice = page.getByRole("combobox", {
+  const choice = page.getByRole("button", {
     name: "Provider and model",
     exact: true,
   });
-  await choice.selectOption(JSON.stringify(["deepseek", "deepseek-flash"]));
+  await chooseModel(page, "deepseek", "deepseek-flash");
   releaseRead();
   await expect(page.locator(".agent-instruction")).toHaveText("Legacy context");
-  await expect(choice).toHaveValue(
-    JSON.stringify(["deepseek", "deepseek-flash"]),
-  );
+  await expect(choice).toHaveAttribute("data-model-id", "deepseek-flash");
   await send(page, "Wait in the original project");
   await expect.poll(state.waiting).toBe(true);
   await composer(page).fill("Newer unsent draft 中文");
-  await choice.selectOption(JSON.stringify(["deepseek", "deepseek-v4-pro"]));
+  await chooseModel(page, "deepseek", "deepseek-v4-pro");
   await expect(composer(page)).toHaveValue("Newer unsent draft 中文");
   await expect(page.locator(".agent-turn")).toHaveCount(2);
   expect(state.sessions.size).toBe(1);
@@ -1169,9 +1471,7 @@ test("WWP-AC02 model switching keeps the conversation and freezes accepted turns
   expect(state.submitted[2]!.history).toContain("Saved answer: Legacy context");
   expect(owner.title).toBe("Legacy context");
   await page.reload();
-  await expect(choice).toHaveValue(
-    JSON.stringify(["deepseek", "deepseek-v4-pro"]),
-  );
+  await expect(choice).toHaveAttribute("data-model-id", "deepseek-v4-pro");
   await openHistory(page);
   await page
     .getByRole("button", { name: "Session details", exact: true })
@@ -1233,4 +1533,245 @@ test("WWP-AC06 Agent hover menus preserve the composer caret and explicit Histor
   await page.keyboard.press("Escape");
   await expect(add).toBeHidden();
   await expect(input).toHaveValue("Keep my unsent instruction 中文");
+});
+
+test("WWP-AC12–13 keyboard model chooser fits a narrow Markdown conversation and keeps the draft", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  await page.addInitScript(() =>
+    localStorage.setItem(
+      "scenesparrow.workspace-panes",
+      JSON.stringify({
+        right: { tab: "planning", collapsed: false, width: 320 },
+      }),
+    ),
+  );
+  await page.goto("/");
+  await send(
+    page,
+    "**The opening**\n\n- A quiet square\n- A passing tram\n\n`Keep the details concrete.`",
+  );
+  const reply = page.locator(".agent-reply");
+  await expect(reply.locator("strong")).toHaveText("The opening");
+  await expect(reply.locator("li")).toHaveCount(2);
+  const bubble = await page.locator(".agent-instruction").boundingBox();
+  const answer = await reply.boundingBox();
+  expect(bubble!.x).toBeGreaterThan(answer!.x);
+  await composer(page).fill("Keep this unsent paragraph 中文");
+  const trigger = page.getByRole("button", {
+    name: "Provider and model",
+    exact: true,
+  });
+  const menu = page.getByRole("dialog", {
+    name: "Provider and model",
+    exact: true,
+  });
+  await trigger.focus();
+  await trigger.press("ArrowDown");
+  await expect(
+    menu.getByRole("option", { name: "Fixture model", exact: true }),
+  ).toBeFocused();
+  await page.keyboard.press("ArrowLeft");
+  await expect(
+    menu.getByRole("tab", { name: "Codex", exact: true }),
+  ).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("ArrowRight");
+  await expect(
+    menu.getByRole("option", { name: "Flash", exact: true }),
+  ).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
+  await expect(trigger).toBeFocused();
+  await expect(trigger).toHaveText("Pro");
+  await expect(composer(page)).toHaveValue("Keep this unsent paragraph 中文");
+  expect(state.sessions.size).toBe(1);
+  await trigger.press("ArrowUp");
+  await expect(
+    menu.getByRole("option", { name: "Pro", exact: true }),
+  ).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  await expect(trigger).toBeFocused();
+  await trigger.click();
+  await composer(page).click();
+  await expect(menu).toBeHidden();
+  await expect(composer(page)).toBeFocused();
+  await page
+    .locator(".agent-conversation")
+    .screenshot({ path: "/tmp/wwp-t05-conversation-320.png" });
+  await trigger.click();
+  const bounds = await menu.boundingBox();
+  const pane = await page
+    .getByRole("complementary", { name: "Assistant", exact: true })
+    .boundingBox();
+  expect(pane!.width).toBe(320);
+  expect(bounds!.x).toBeGreaterThanOrEqual(pane!.x);
+  expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(pane!.x + pane!.width);
+  expect(
+    await menu.evaluate((node) => node.scrollWidth <= node.clientWidth),
+  ).toBe(true);
+  await page.screenshot({ path: "/tmp/wwp-t05-conversation-model-320.png" });
+  await page
+    .locator(".agent-conversation")
+    .screenshot({ path: "/tmp/wwp-t05-conversation-320-detail.png" });
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect.poll(() => state.submitted.length).toBe(2);
+  expect(state.submitted[1]!.modelId).toBe("deepseek-v4-pro");
+  expect(state.submitted[1]!.session).toBe(state.submitted[0]!.session);
+});
+
+for (const reopen of [false, true]) {
+  test(`WWP-AC13 ${reopen ? "restored" : "captured"} retry keeps its document and the unsent composer`, async ({
+    page,
+  }) => {
+    const state = await fixture(page);
+    await page.goto("/");
+    const editor = page.locator("#markdown-editor");
+    await editor.fill("Original manuscript for retry.");
+    await editor.press("Control+s");
+    await expect(page.getByTestId("save-status")).toHaveText("Saved");
+    await send(page, "Wait in the original project");
+    await expect.poll(state.waiting).toBe(true);
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    state.release();
+    const original = [...state.sessions.values()][0]!.turns[0]!;
+    if (reopen) await page.reload();
+    await page
+      .locator(".writing-view-switch")
+      .getByRole("button", { name: "Outline", exact: true })
+      .click();
+    await composer(page).fill("A new unsent outline request");
+    await page
+      .locator(".agent-turn")
+      .first()
+      .getByRole("button", { name: "Retry", exact: true })
+      .click();
+    await expect.poll(() => state.submitted.length).toBe(2);
+    const retried = [...state.sessions.values()][0]!.turns[1]!;
+    expect(retried.instruction).toBe(original.instruction);
+    expect(retried.attachment).toEqual(original.attachment);
+    expect(retried.context.kind).toBe("manuscript");
+    await expect(composer(page)).toHaveValue("A new unsent outline request");
+    await page.getByRole("button", { name: "Stop", exact: true }).click();
+    state.release();
+    await page
+      .locator(".writing-view-switch")
+      .getByRole("button", { name: "Manuscript", exact: true })
+      .click();
+    await editor.fill("A newer manuscript must not replace retry context.");
+    await editor.press("Control+s");
+    await expect(page.getByTestId("save-status")).toHaveText("Saved");
+    await page
+      .locator(".agent-turn")
+      .first()
+      .getByRole("button", { name: "Retry", exact: true })
+      .click();
+    await expect(page.locator(".agent-turn").last()).toHaveAttribute(
+      "data-agent-status",
+      "failed",
+    );
+    expect(state.submitted.length).toBe(2);
+    await expect(composer(page)).toHaveValue("A new unsent outline request");
+  });
+}
+
+test("WWP-AC13 generation retry keeps the newer composer and its recorded brief", async ({
+  page,
+}) => {
+  const state = await fixture(page);
+  await page.goto("/");
+  await send(page, "Start a conversation");
+  await expect(page.locator(".agent-turn")).toHaveAttribute(
+    "data-agent-status",
+    "completed",
+  );
+  const owner = [...state.sessions.values()][0]!;
+  owner.generations.push({
+    id: randomUUID(),
+    engineId: "direct-api",
+    modelId: "actual-generation-model",
+    kind: "outline",
+    instruction: "Original generation brief",
+    status: "failed",
+    text: "",
+    errorCode: "AI_PROVIDER_ERROR",
+    revision: "",
+    outlineRevision: null,
+    createdAt: Date.now(),
+  });
+  await page.reload();
+  await expect(page.locator('[data-generation-status="failed"]')).toContainText(
+    "actual-generation-model",
+  );
+  await composer(page).fill("Keep my newer unsent brief");
+  await page
+    .locator('[data-generation-status="failed"]')
+    .getByRole("button", { name: "Retry", exact: true })
+    .click();
+  await expect.poll(() => owner.generations.length).toBe(2);
+  await expect(
+    page.locator('[data-generation-status="completed"]'),
+  ).toContainText("actual-generation-model");
+  expect(owner.generations[1]!.instruction).toBe("Original generation brief");
+  await expect(composer(page)).toHaveValue("Keep my newer unsent brief");
+});
+
+test.describe("WWP-AC12 touch and unavailable models", () => {
+  test.use({ hasTouch: true });
+  test("tap selection preserves the draft and unavailable engines cannot send", async ({
+    page,
+  }) => {
+    await fixture(page);
+    await page.route("**/api/v1/agent/catalog", (route) =>
+      route.fulfill({
+        json: [
+          {
+            id: "codex",
+            label: "Codex",
+            available: true,
+            models: [{ id: "fixture-model", label: "Fixture model" }],
+          },
+          {
+            id: "deepseek",
+            label: "DeepSeek",
+            available: false,
+            models: [{ id: "deepseek-flash", label: "Flash" }],
+          },
+          { id: "claude", label: "Claude", available: false, models: [] },
+        ],
+      }),
+    );
+    await page.goto("/");
+    await composer(page).fill("A draft while the provider is unavailable");
+    const trigger = page.getByRole("button", {
+      name: "Provider and model",
+      exact: true,
+    });
+    const menu = page.getByRole("dialog", {
+      name: "Provider and model",
+      exact: true,
+    });
+    await trigger.tap();
+    await menu.getByRole("tab", { name: "Claude", exact: true }).tap();
+    await expect(menu.getByRole("status")).toHaveText("No models available");
+    await expect(menu.getByRole("option")).toHaveCount(0);
+    await menu.getByRole("tab", { name: "DeepSeek", exact: true }).tap();
+    await expect(menu.getByText("Unavailable", { exact: true })).toBeVisible();
+    await menu.getByRole("option", { name: "Flash", exact: true }).tap();
+    await expect(menu).toBeHidden();
+    await expect(trigger).toHaveText("Flash");
+    await expect(composer(page)).toHaveValue(
+      "A draft while the provider is unavailable",
+    );
+    await expect(
+      page.getByRole("button", { name: "Send", exact: true }),
+    ).toBeDisabled();
+    await trigger.tap();
+    await composer(page).tap();
+    await expect(menu).toBeHidden();
+  });
 });

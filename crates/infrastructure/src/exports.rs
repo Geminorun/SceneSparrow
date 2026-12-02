@@ -602,7 +602,8 @@ impl SqliteProjectRepository {
             std::thread::sleep(Duration::from_millis(10));
         }
         if writer.join().ok() != Some(true) {
-            failure = Some("WORKER_UNAVAILABLE");
+            // Terminating an over-limit worker can close stdin before the writer runs.
+            failure.get_or_insert("WORKER_UNAVAILABLE");
         }
         let output = reader.join().ok().and_then(|r| r.ok()).unwrap_or_default();
         let envelope: serde_json::Value = serde_json::from_slice(&output).unwrap_or_default();

@@ -222,3 +222,45 @@ test("MAI-AC01: selected nested parent deletion counts its complete subtree and 
   assert.equal(all.count, 4);
   assert.deepEqual(all.ranges, [{ from: 0, to: doc.content.size }]);
 });
+
+test("WWP-AC14: empty visual paragraphs do not shift later source anchors", async () => {
+  const { createRequire } = await import("node:module");
+  const require = createRequire(
+    new URL("../../packages/editor-ui/package.json", import.meta.url),
+  );
+  const { Node, Schema } = require("@tiptap/pm/model");
+  const { editorBlocks, commentSpans } =
+    await import("../../packages/editor-ui/src/markdown/editor-annotations.ts");
+  const schema = new Schema({
+    nodes: {
+      doc: { content: "block+" },
+      paragraph: { group: "block", content: "text*" },
+      text: { group: "inline" },
+    },
+  });
+  const source = "First\n\n\n\nSecond";
+  const doc = Node.fromJSON(schema, {
+    type: "doc",
+    content: [
+      { type: "paragraph", content: [{ type: "text", text: "First" }] },
+      { type: "paragraph" },
+      { type: "paragraph", content: [{ type: "text", text: "Second" }] },
+    ],
+  });
+  assert.deepEqual(
+    editorBlocks(doc, source).map(({ block, position }) => [
+      source.slice(block.start, block.end),
+      doc.textBetween(
+        position.textStart,
+        position.textStart + position.textSize,
+      ),
+    ]),
+    [
+      ["First", "First"],
+      ["Second", "Second"],
+    ],
+  );
+  assert.deepEqual(commentSpans(doc, source, { start: 9, end: 15 }), [
+    { from: 10, to: 16 },
+  ]);
+});

@@ -77,7 +77,7 @@ fn batch_context(text: &str, annotations: MarkdownAnnotations) -> AgentBatchCont
     let comments: Vec<_> = annotations
         .comments
         .into_iter()
-        .filter(|c| c.status == MarkdownCommentStatus::Open)
+        .filter(|c| c.status == MarkdownCommentStatus::Open && c.question != Some(true))
         .collect();
     let mut scopes: Vec<AgentEditScope> = vec![];
     let mut unresolved = vec![];
@@ -524,7 +524,13 @@ impl AgentDocuments for MarkdownProjects {
             return Err("AGENT_SESSION_LIMIT");
         }
         self.write_conversation_file(&view.project_id, &format!("{}.json", view.id), view)?;
+        let question_ids: std::collections::BTreeSet<_> = view
+            .turns
+            .iter()
+            .filter_map(|t| t.attachment.question_id.clone())
+            .collect();
         let summary = AgentConversationSummary {
+            question_ids: Some(question_ids.into_iter().take(32).collect()),
             id: view.id.clone(),
             project_id: view.project_id.clone(),
             title: view.title.clone(),
@@ -630,6 +636,26 @@ impl AgentDocuments for MarkdownProjects {
                 return Err("AGENT_SELECTION_INVALID");
             }
             selection(&text, selected)?;
+        }
+        if let Some(question_id) = &attachment.question_id {
+            let comments = self
+                .annotations_inner(project, attachment.kind.clone())?
+                .comments;
+            let question = comments
+                .iter()
+                .find(|c| &c.id == question_id && c.question == Some(true))
+                .ok_or("MARKDOWN_ANCHOR_INVALID")?;
+            let selected = attachment
+                .selection
+                .as_ref()
+                .ok_or("AGENT_SELECTION_INVALID")?;
+            if attachment.research != Some(true)
+                || question.anchor.resolved_start != Some(selected.range.start)
+                || question.anchor.resolved_end != Some(selected.range.end)
+                || question.anchor.quote != selected.quote
+            {
+                return Err("AGENT_SELECTION_INVALID");
+            }
         }
         Ok(CapturedDocument {
             context: AgentContext {
@@ -772,6 +798,7 @@ mod tests {
         let project = store.create("Prefix 中文 suffix".into()).unwrap();
         let start = project.text.find('中').unwrap();
         let mut attachment = AgentAttachment {
+            question_id: None,
             research: None,
             kind: MarkdownDocumentKind::Manuscript,
             revision: Some(project.revision.clone()),
@@ -859,6 +886,7 @@ mod tests {
             .unwrap();
         let start = outline.text.find("Target 中文").unwrap();
         let attachment = AgentAttachment {
+            question_id: None,
             research: None,
             kind: MarkdownDocumentKind::Outline,
             revision: outline.revision.clone(),
@@ -990,6 +1018,7 @@ mod conversation_tests {
             engine_id: Some("deepseek".into()),
             model_id: Some("deepseek-v4-pro".into()),
             attachment: AgentAttachment {
+                question_id: None,
                 research: None,
                 kind: MarkdownDocumentKind::Manuscript,
                 revision: Some(project.revision.clone()),
@@ -1105,6 +1134,7 @@ mod conversation_tests {
                 capture_request: if n == 0 { None } else { Some(true) },
                 instruction: "Question".into(),
                 attachment: AgentAttachment {
+                    question_id: None,
                     research: None,
                     kind: MarkdownDocumentKind::Manuscript,
                     revision: Some(project.revision.clone()),
@@ -1237,6 +1267,7 @@ mod conversation_tests {
                     capture_request: Some(true),
                     instruction: "Question again".into(),
                     attachment: AgentAttachment {
+                        question_id: None,
                         research: None,
                         kind: MarkdownDocumentKind::Manuscript,
                         revision: Some(current.revision.clone()),
@@ -1309,6 +1340,7 @@ mod conversation_tests {
             request_id: id.into(),
             instruction: "First instruction 中文".into(),
             attachment: AgentAttachment {
+                question_id: None,
                 research: None,
                 kind: MarkdownDocumentKind::Manuscript,
                 revision: Some(project.revision.clone()),
@@ -1463,6 +1495,7 @@ mod conversation_tests {
                     request_id: "discard-turn".into(),
                     instruction: "Discard this".into(),
                     attachment: AgentAttachment {
+                        question_id: None,
                         research: None,
                         kind: MarkdownDocumentKind::Manuscript,
                         revision: Some(saved.revision.clone()),
@@ -1556,6 +1589,7 @@ mod batch_tests {
                     &doc.project_id,
                     kind.clone(),
                     MarkdownAnnotationAction::Comment {
+                        question: None,
                         revision: doc.revision.clone().unwrap(),
                         range: range(&doc.text, quote),
                         text: format!("Improve {quote}"),
@@ -1575,6 +1609,115 @@ mod batch_tests {
             .unwrap();
         (root, store, doc)
     }
+    #[test]
+    fn wwp_ac14_questions_are_read_only_and_only_the_unchanged_snapshot_closes() {
+        let (_root, store, doc) = setup(MarkdownDocumentKind::Manuscript);
+        let project = &doc.project_id;
+        let kind = doc.kind.clone();
+        let revision = doc.revision.clone().unwrap();
+        let data = store
+            .annotate(
+                project,
+                kind.clone(),
+                MarkdownAnnotationAction::Comment {
+                    question: Some(true),
+                    revision: revision.clone(),
+                    range: range(&doc.text, "First 中文"),
+                    text: "What evidence supports this?".into(),
+                },
+            )
+            .unwrap();
+        let question = data
+            .comments
+            .iter()
+            .find(|c| c.question == Some(true))
+            .unwrap()
+            .clone();
+        assert_eq!(batch_context(&doc.text, data).comments.len(), 3);
+        assert_eq!(
+            store
+                .scoped_snapshot(project, kind.clone(), &revision, &question.id)
+                .unwrap_err(),
+            "MARKDOWN_ANCHOR_INVALID"
+        );
+        store
+            .annotate(
+                project,
+                kind.clone(),
+                MarkdownAnnotationAction::Edit {
+                    id: question.id.clone(),
+                    revision: revision.clone(),
+                    previous_text: question.text.clone(),
+                    text: "A changed question".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .annotate(
+                    project,
+                    kind.clone(),
+                    MarkdownAnnotationAction::AnswerQuestion {
+                        revision: revision.clone(),
+                        question: question.clone(),
+                    }
+                )
+                .unwrap_err(),
+            "MARKDOWN_CONFLICT"
+        );
+        let live = store
+            .annotations(project, kind.clone())
+            .unwrap()
+            .comments
+            .into_iter()
+            .find(|c| c.id == question.id)
+            .unwrap();
+        store
+            .annotate(
+                project,
+                kind.clone(),
+                MarkdownAnnotationAction::AnswerQuestion {
+                    revision: revision.clone(),
+                    question: live.clone(),
+                },
+            )
+            .unwrap();
+        // Repeating an acknowledged close is idempotent; it never changes text or notes.
+        let data = store
+            .annotate(
+                project,
+                kind.clone(),
+                MarkdownAnnotationAction::AnswerQuestion {
+                    revision,
+                    question: live,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            data.comments
+                .iter()
+                .filter(|c| c.status == MarkdownCommentStatus::Open)
+                .count(),
+            3
+        );
+        assert_eq!(store.read_document(project, kind).unwrap(), doc);
+    }
+
+    #[test]
+    fn wwp_ac14_history_summaries_index_retained_question_receipts() {
+        let (_root, store, doc) = setup(MarkdownDocumentKind::Manuscript);
+        let (sessions, owner, mut turn) = start(store.clone(), &doc, "changes");
+        let mut view = sessions.read(&doc.project_id, &owner.id).unwrap();
+        turn.attachment.question_id = Some("question-receipt".into());
+        view.turns = vec![turn.clone(), turn];
+        store.save_conversation(&view).unwrap();
+        let summaries = store.conversations(&doc.project_id).unwrap();
+        assert_eq!(
+            summaries.conversations[0].question_ids,
+            Some(vec!["question-receipt".into()])
+        );
+    }
+
     fn start(
         store: Arc<MarkdownProjects>,
         doc: &MarkdownDocument,
@@ -1602,6 +1745,7 @@ mod batch_tests {
                     request_id: "send".into(),
                     instruction: "Revise this draft".into(),
                     attachment: AgentAttachment {
+                        question_id: None,
                         research: None,
                         kind: doc.kind.clone(),
                         revision: doc.revision.clone(),
@@ -2355,6 +2499,7 @@ mod batch_tests {
                 &doc.project_id,
                 doc.kind.clone(),
                 MarkdownAnnotationAction::Comment {
+                    question: None,
                     revision: doc.revision.clone().unwrap(),
                     range: range(&doc.text, "中文"),
                     text: "Clarify the same phrase".into(),
@@ -2373,6 +2518,7 @@ mod batch_tests {
             .capture(
                 &doc.project_id,
                 &AgentAttachment {
+                    question_id: None,
                     research: None,
                     kind: doc.kind.clone(),
                     revision: changed.revision.clone(),

@@ -6,6 +6,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { flushSync } from "react-dom";
+import { fromMarkdown } from "mdast-util-from-markdown";
 import type {
   MarkdownExchangeDocument,
   MarkdownProject,
@@ -105,6 +106,35 @@ function sourceOffsets(text: string) {
   return offsets;
 }
 const lastProjectKey = "scenesparrow.markdown-project";
+function words(text: string) {
+  return (
+    (text.match(/\p{Script=Han}/gu)?.length ?? 0) +
+    (text
+      .replace(/\p{Script=Han}/gu, " ")
+      .match(/[\p{L}\p{N}]+(?:['’-][\p{L}\p{N}]+)*/gu)?.length ?? 0)
+  );
+}
+function documentStatistics(source: string) {
+  const root = fromMarkdown(source);
+  let paragraphs = 0;
+  function text(node: typeof root | (typeof root.children)[number]): string {
+    if (node.type === "paragraph") paragraphs++;
+    if (node.type === "break") return "\n";
+    if ("children" in node)
+      return node.children
+        .map(text)
+        .join(
+          ["paragraph", "heading", "strong", "emphasis", "link"].includes(
+            node.type,
+          )
+            ? ""
+            : "\n",
+        );
+    return "value" in node ? node.value : "";
+  }
+  const visible = text(root);
+  return { words: words(visible), paragraphs };
+}
 export function MarkdownWorkspace({
   platformClient,
 }: {
@@ -147,18 +177,10 @@ export function MarkdownWorkspace({
         range: MarkdownRange;
         source: string;
         explicit: boolean;
+        text?: string;
       } | null
     >
   >({ manuscript: null, outline: null });
-  const selectionsRef = useRef(selections);
-  selectionsRef.current = selections;
-  const [agentAttachment, setAgentAttachment] = useState<{
-    kind: MarkdownDocumentKind;
-    owner: Buffer;
-    selected: NonNullable<typeof selections.manuscript>;
-  } | null>(null);
-  const agentAttachmentRef = useRef(agentAttachment);
-  agentAttachmentRef.current = agentAttachment;
   const annotationGeneration = useRef({ manuscript: 0, outline: 0 });
   function annotated(kind: MarkdownDocumentKind, data: MarkdownAnnotations) {
     annotationGeneration.current[kind]++;
@@ -222,6 +244,7 @@ export function MarkdownWorkspace({
   const settingsBackdrop = useDialogBackdrop(() => settings.current?.close());
   const [draft, setDraft] = useState<WritingDraft | null>(null);
   const draftRef = useRef<WritingDraft | null>(null);
+  const savedGenerations = useRef(new Set<string>());
   const [exchange, setExchange] = useState<ExchangeCandidate | null>(null);
   const exchangeRef = useRef<ExchangeCandidate | null>(null);
   const [separateProject, setSeparateProject] = useState<string | null>(null);
@@ -273,6 +296,7 @@ export function MarkdownWorkspace({
             },
           );
     draftRef.current = null;
+    savedGenerations.current.clear();
     setDraft(null);
     exchangeRef.current = null;
     setExchange(null);
@@ -280,7 +304,6 @@ export function MarkdownWorkspace({
     setView("manuscript");
     setWritingBusy(false);
     setSelections({ manuscript: null, outline: null });
-    setAgentAttachment(null);
     setAnnotations({
       manuscript: emptyAnnotations(),
       outline: emptyAnnotations(),
@@ -487,13 +510,13 @@ export function MarkdownWorkspace({
       setView("outline");
     });
   }
-  async function useDraft() {
+  async function useDraft(originView = "draft") {
     const candidate = draftRef.current;
-    if (!candidate || applyingRef.current) return;
+    if (!candidate || applyingRef.current) return false;
     applyingRef.current = true;
     setApplying(true);
     try {
-      await composition.run("use-draft", async () => {
+      const saved = await composition.run("use-draft", async () => {
         assertDraft(candidate);
         const pending = buffer.current?.pending;
         if (pending) await pending;
@@ -505,21 +528,44 @@ export function MarkdownWorkspace({
         if (draftRef.current === candidate) {
           draftRef.current = null;
           setDraft(null);
-          setView("manuscript");
+          if (viewRef.current === originView) setView("manuscript");
         }
+        return true;
       });
+      return saved === true;
     } catch (failure) {
       if (failure instanceof ApiError && failure.code === "MARKDOWN_CONFLICT") {
         candidate.conflict = true;
         redraw();
       }
-      notice.report(failure);
+      if (buffer.current === candidate.capture.session) {
+        notice.report(failure);
+        if (viewRef.current === originView) setView("draft");
+      }
+      return false;
     } finally {
       applyingRef.current = false;
       setApplying(false);
     }
   }
   const current = buffer.current;
+  const statistics = useMemo(
+    () => documentStatistics(current?.text ?? ""),
+    [current?.text],
+  );
+  const manuscriptSelection = selections.manuscript;
+  const selectedWords =
+    manuscriptSelection?.explicit &&
+    manuscriptSelection.source === current?.text
+      ? manuscriptSelection.text !== undefined
+        ? words(manuscriptSelection.text)
+        : documentStatistics(
+            current.text.slice(
+              utf16Offset(current.text, manuscriptSelection.range.start),
+              utf16Offset(current.text, manuscriptSelection.range.end),
+            ),
+          ).words
+      : 0;
   const projection = useMemo(
     () => (current ? projectSource(current.text) : null),
     [current?.project.projectId, current?.editorSession],
@@ -531,20 +577,6 @@ export function MarkdownWorkspace({
     [outlineCurrent?.project.projectId, outlineCurrent?.editorSession],
   );
   const activeBuffer = documentBufferFor(activeKind());
-  const agentSelection = agentAttachment?.selected;
-  const agentExcerpt = useMemo(
-    () =>
-      agentSelection?.explicit
-        ? new TextDecoder("utf-8", { ignoreBOM: true })
-            .decode(
-              new TextEncoder()
-                .encode(agentSelection.source)
-                .subarray(agentSelection.range.start, agentSelection.range.end),
-            )
-            .slice(0, 120)
-        : null,
-    [agentSelection],
-  );
   const saving = !!activeBuffer?.saving;
   const saveFailed = !!activeBuffer?.failed;
   const autosavePaused = !!activeBuffer?.paused;
@@ -656,7 +688,9 @@ export function MarkdownWorkspace({
     } else if (restoreFocus && commentsTrigger.current?.isConnected)
       commentsTrigger.current.focus();
   }
-  function showComments() {
+  const [questionEditor, setQuestionEditor] = useState(false);
+  function showComments(question = false) {
+    setQuestionEditor(question);
     const kind = sourceOpen.current ? sourceKind.current : activeKind();
     const owner = documentBufferFor(kind);
     const selected = selections[kind];
@@ -794,10 +828,7 @@ export function MarkdownWorkspace({
             selected.source !== documentBufferFor(kind)?.text
           }
           onMouseDown={(event) => event.preventDefault()}
-          onClick={() => {
-            if (sourceOpen.current) closeSource(false);
-            askSelection(kind);
-          }}
+          onClick={() => showComments(true)}
         >
           {t.markdownAsk}
         </button>
@@ -822,7 +853,7 @@ export function MarkdownWorkspace({
           aria-label={t.markdownAddComment}
           disabled={!hasSelection}
           onMouseDown={(event) => event.preventDefault()}
-          onClick={showComments}
+          onClick={() => showComments()}
         >
           <WorkspaceIcon name="comment" />
         </button>
@@ -1001,22 +1032,6 @@ export function MarkdownWorkspace({
       projectId: current.project.projectId,
     };
   }
-  function askSelection(kind: MarkdownDocumentKind) {
-    const selected = selectionsRef.current[kind];
-    const owner = documentBufferFor(kind);
-    if (
-      !selected?.explicit ||
-      !owner ||
-      selected.source !== owner.text ||
-      selected.range.end <= selected.range.start
-    )
-      return;
-    setAgentAttachment({ kind, owner, selected });
-    pane.open("agent");
-    requestAnimationFrame(() =>
-      document.getElementById("markdown-agent-composer")?.focus(),
-    );
-  }
   async function inlineComment(
     kind: MarkdownDocumentKind,
     source: string,
@@ -1024,6 +1039,7 @@ export function MarkdownWorkspace({
     text: string,
     existing?: MarkdownComment,
     resolve = false,
+    question = false,
   ) {
     const capture = await prepareReview(kind);
     if (capture.text !== source) throw new ApiError("MARKDOWN_CONFLICT");
@@ -1044,7 +1060,13 @@ export function MarkdownWorkspace({
               previousText: existing.text,
               text,
             }
-        : { action: "comment", revision: capture.revision, range, text },
+        : {
+            action: "comment",
+            revision: capture.revision,
+            range,
+            text,
+            ...(question ? { question: true } : {}),
+          },
     );
     if (documentBufferFor(kind) === capture.session) annotated(kind, data);
     return data.comments.find((comment) =>
@@ -1078,11 +1100,16 @@ export function MarkdownWorkspace({
     return capture();
   }
   async function openGeneration(entry: AgentGeneration) {
+    if (generationSaved(entry)) {
+      setView("manuscript");
+      return;
+    }
     const context = capture();
     if (
       context.revision !== entry.revision ||
       (entry.kind === "draft" &&
-        context.outline?.revision !== entry.outlineRevision)
+        (context.text !== buffer.current?.project.text ||
+          context.outline?.revision !== entry.outlineRevision))
     )
       throw new ApiError("MARKDOWN_DRAFT_CONFLICT");
     if (
@@ -1100,6 +1127,16 @@ export function MarkdownWorkspace({
       setView("draft");
     }
   }
+  function generationSaved(entry: AgentGeneration) {
+    const current = buffer.current;
+    // shortcut: reload recognizes only the current saved text; persist outcomes if older save status is needed.
+    return (
+      entry.kind === "draft" &&
+      !!current &&
+      (savedGenerations.current.has(entry.id) ||
+        (entry.status === "completed" && current.project.text === entry.text))
+    );
+  }
   async function generateInConversation(
     kind: "outline" | "draft",
     brief: string,
@@ -1108,9 +1145,14 @@ export function MarkdownWorkspace({
     const originView = view;
     const context = await prepareWriting(kind);
     if (
-      kind === "outline" &&
-      context.outline?.text.trim() &&
-      !window.confirm(t.markdownReplaceOutlineConfirm)
+      (kind === "outline"
+        ? context.outline?.text.trim()
+        : context.text.trim()) &&
+      !window.confirm(
+        kind === "outline"
+          ? t.markdownReplaceOutlineConfirm
+          : t.markdownReplaceManuscriptConfirm,
+      )
     )
       return false;
     const conversationId = await conversation();
@@ -1145,7 +1187,8 @@ export function MarkdownWorkspace({
     else {
       draftRef.current = candidate;
       setDraft(candidate);
-      if (viewRef.current === originView) setView("draft");
+      if ((await useDraft(originView)) && buffer.current === context.session)
+        savedGenerations.current.add(result.actionId);
     }
     return true;
   }
@@ -1156,28 +1199,6 @@ export function MarkdownWorkspace({
     const current = documentBufferFor(kind);
     if (!current || current !== owner)
       throw new ApiError("AGENT_CONTEXT_INVALID");
-    const attached = agentAttachmentRef.current;
-    const selected =
-      attached?.kind === kind && attached.owner === current
-        ? attached.selected
-        : null;
-    if (selected?.explicit && selected.source !== current.text)
-      throw new ApiError("AGENT_CONTEXT_STALE");
-    if (selected?.explicit && selected.range.end <= selected.range.start)
-      throw new ApiError("AGENT_SELECTION_INVALID");
-    const selection = selected?.explicit
-      ? {
-          range: { ...selected.range },
-          quote: new TextDecoder("utf-8", {
-            fatal: true,
-            ignoreBOM: true,
-          }).decode(
-            new TextEncoder()
-              .encode(current.text)
-              .subarray(selected.range.start, selected.range.end),
-          ),
-        }
-      : null;
     const captured: AgentCapture = {
       projectId: current.project.projectId,
       kind,
@@ -1185,7 +1206,7 @@ export function MarkdownWorkspace({
       epoch: current.epoch,
       text: current.text,
       revision: current.project.revision,
-      selection,
+      selection: null,
     };
     const unchanged = () => {
       if (
@@ -1196,10 +1217,9 @@ export function MarkdownWorkspace({
         throw new ApiError("AGENT_CONTEXT_STALE");
     };
     if (
-      selection ||
       current.text !== current.project.text ||
       annotationsRef.current[kind].comments.some(
-        (comment) => comment.status === "open",
+        (comment) => comment.status === "open" && !comment.question,
       )
     ) {
       if (current.pending) await current.pending;
@@ -1819,28 +1839,105 @@ export function MarkdownWorkspace({
                           }
                           composition={composition}
                           documentLabel={
-                            (agentAttachment?.kind ?? activeKind()) ===
-                            "outline"
+                            activeKind() === "outline"
                               ? t.writingOutline
                               : t.manuscript
                           }
-                          quote={agentExcerpt}
                           pendingComments={
-                            annotations[
-                              agentAttachment?.kind ?? activeKind()
-                            ].comments.filter(
-                              (comment) => comment.status === "open",
+                            annotations[activeKind()].comments.filter(
+                              (comment) =>
+                                comment.status === "open" && !comment.question,
                             ).length
                           }
-                          clearSelection={
-                            agentAttachment
-                              ? () => setAgentAttachment(null)
-                              : undefined
+                          pendingQuestions={
+                            annotations[activeKind()].comments.filter(
+                              (c) => c.status === "open" && c.question,
+                            ).length
                           }
+                          captureQuestions={(capture) =>
+                            annotationsRef.current[
+                              capture?.kind ?? activeKind()
+                            ].comments
+                              .filter((c) => c.status === "open" && c.question)
+                              .map((c) => structuredClone(c))
+                              .sort(
+                                (a, b) =>
+                                  (a.anchor.resolvedStart ?? Infinity) -
+                                  (b.anchor.resolvedStart ?? Infinity),
+                              )
+                          }
+                          refreshQuestions={async (capture, questions) => {
+                            validateAgent(capture, "AGENT_CONTEXT_STALE");
+                            const data = await client.annotations(
+                              capture.projectId,
+                              capture.kind,
+                            );
+                            validateAgent(capture, "AGENT_CONTEXT_STALE");
+                            const identity = (q: MarkdownComment) =>
+                              JSON.stringify([
+                                q.id,
+                                q.kind,
+                                q.text,
+                                q.question,
+                                q.anchor.sourceRevision,
+                                q.anchor.start,
+                                q.anchor.end,
+                                q.anchor.quote,
+                                q.anchor.fingerprint,
+                                q.anchor.structure,
+                                q.anchor.before,
+                                q.anchor.after,
+                              ]);
+                            return questions
+                              .flatMap((original) => {
+                                const live = data.comments.find(
+                                  (q) => q.id === original.id,
+                                );
+                                return live?.status === "open" &&
+                                  identity(live) === identity(original)
+                                  ? [live]
+                                  : [];
+                              })
+                              .sort(
+                                (a, b) =>
+                                  (a.anchor.resolvedStart ?? Infinity) -
+                                  (b.anchor.resolvedStart ?? Infinity),
+                              );
+                          }}
+                          settleQuestion={async (capture, question) => {
+                            validateAgent(capture, "AGENT_CONTEXT_STALE");
+                            const generation =
+                              annotationGeneration.current[capture.kind];
+                            const data = await client.annotate(
+                              capture.projectId,
+                              capture.kind,
+                              {
+                                action: "answerQuestion",
+                                revision: capture.revision!,
+                                question,
+                              },
+                            );
+                            if (
+                              documentBufferFor(capture.kind) ===
+                              capture.session
+                            ) {
+                              if (
+                                annotationGeneration.current[capture.kind] ===
+                                  generation &&
+                                documentBufferFor(capture.kind)?.project
+                                  .revision === capture.revision
+                              )
+                                annotated(capture.kind, data);
+                              else
+                                await refreshAnnotations(
+                                  capture.kind,
+                                  capture.projectId,
+                                );
+                            }
+                          }}
                           prepareIntent={() => {
-                            const kind = agentAttachment?.kind ?? activeKind();
-                            const owner =
-                              agentAttachment?.owner ?? documentBufferFor(kind);
+                            const kind = activeKind();
+                            const owner = documentBufferFor(kind);
                             return () => prepareAgent(kind, owner);
                           }}
                           validate={(capture) =>
@@ -1931,6 +2028,7 @@ export function MarkdownWorkspace({
                           draftAction={draftAction}
                           generationBusy={setWritingBusy}
                           openGeneration={openGeneration}
+                          generationSaved={generationSaved}
                         />
                       </section>
                     </>
@@ -1944,18 +2042,18 @@ export function MarkdownWorkspace({
                     aria-label={t.writingView}
                   >
                     <button
-                      aria-pressed={view === "manuscript" || view === "draft"}
-                      onMouseDown={(event) => event.preventDefault()}
-                      onClick={() => setView("manuscript")}
-                    >
-                      {t.manuscript}
-                    </button>
-                    <button
                       aria-pressed={view === "outline"}
                       onMouseDown={(event) => event.preventDefault()}
                       onClick={() => setView("outline")}
                     >
                       {t.writingOutline}
+                    </button>
+                    <button
+                      aria-pressed={view === "manuscript" || view === "draft"}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => setView("manuscript")}
+                    >
+                      {t.manuscript}
                     </button>
                     {exchange && (
                       <button
@@ -2043,7 +2141,10 @@ export function MarkdownWorkspace({
                       <WorkspaceIcon name="menu" />
                     </summary>
                     <div className="document-menu-content">
-                      <button disabled={!activeBuffer} onClick={showComments}>
+                      <button
+                        disabled={!activeBuffer}
+                        onClick={() => showComments()}
+                      >
                         {t.markdownManageComments}
                       </button>
                       <button
@@ -2147,18 +2248,30 @@ export function MarkdownWorkspace({
                             annotationsRef.current.outline,
                           )
                         }
-                        selection={(ranges, range, source, explicit) =>
+                        selection={(ranges, range, source, explicit, text) =>
                           setSelections((current) => ({
                             ...current,
                             outline:
                               ranges.length || explicit
-                                ? { ranges, range, source, explicit }
+                                ? {
+                                    ranges,
+                                    range,
+                                    source,
+                                    explicit,
+                                    ...(text !== undefined ? { text } : {}),
+                                  }
                                 : null,
                           }))
                         }
                         annotations={annotations.outline}
-                        ask={() => askSelection("outline")}
-                        comment={(source, range, text, existing, resolve) =>
+                        comment={(
+                          source,
+                          range,
+                          text,
+                          existing,
+                          resolve,
+                          question,
+                        ) =>
                           inlineComment(
                             "outline",
                             source,
@@ -2166,6 +2279,7 @@ export function MarkdownWorkspace({
                             text,
                             existing,
                             resolve,
+                            question,
                           )
                         }
                         lock={(ranges, source, locked) =>
@@ -2225,18 +2339,30 @@ export function MarkdownWorkspace({
                             annotationsRef.current.manuscript,
                           )
                         }
-                        selection={(ranges, range, source, explicit) =>
+                        selection={(ranges, range, source, explicit, text) =>
                           setSelections((current) => ({
                             ...current,
                             manuscript:
                               ranges.length || explicit
-                                ? { ranges, range, source, explicit }
+                                ? {
+                                    ranges,
+                                    range,
+                                    source,
+                                    explicit,
+                                    ...(text !== undefined ? { text } : {}),
+                                  }
                                 : null,
                           }))
                         }
                         annotations={annotations.manuscript}
-                        ask={() => askSelection("manuscript")}
-                        comment={(source, range, text, existing, resolve) =>
+                        comment={(
+                          source,
+                          range,
+                          text,
+                          existing,
+                          resolve,
+                          question,
+                        ) =>
                           inlineComment(
                             "manuscript",
                             source,
@@ -2244,6 +2370,7 @@ export function MarkdownWorkspace({
                             text,
                             existing,
                             resolve,
+                            question,
                           )
                         }
                         lock={(ranges, source, locked) =>
@@ -2275,6 +2402,33 @@ export function MarkdownWorkspace({
                       </div>
                     ))}
                 </div>
+                {view === "manuscript" && (
+                  <footer
+                    className="markdown-document-statistics"
+                    aria-label={t.markdownDocumentStatistics}
+                  >
+                    <span>
+                      {t.markdownWordCount.replace(
+                        "{count}",
+                        String(statistics.words),
+                      )}
+                    </span>
+                    <span>
+                      {t.markdownParagraphCount.replace(
+                        "{count}",
+                        String(statistics.paragraphs),
+                      )}
+                    </span>
+                    {!!manuscriptSelection?.explicit && (
+                      <span>
+                        {t.markdownSelectedWordCount.replace(
+                          "{count}",
+                          String(selectedWords),
+                        )}
+                      </span>
+                    )}
+                  </footer>
+                )}
                 {current && exchange && (
                   <section
                     className="markdown-draft markdown-exchange"
@@ -2381,9 +2535,16 @@ export function MarkdownWorkspace({
               client={platformClient}
               t={t}
               kind={commentsKind}
+              question={questionEditor}
               annotations={annotations[commentsKind]}
               selection={
-                commentsSelection?.ranges.length ? commentsSelection : null
+                commentsSelection &&
+                (commentsSelection.ranges.length ||
+                  (questionEditor &&
+                    commentsSelection.range.end >
+                      commentsSelection.range.start))
+                  ? commentsSelection
+                  : null
               }
               composition={composition}
               prepare={prepareReview}

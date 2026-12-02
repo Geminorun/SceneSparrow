@@ -27,22 +27,42 @@ async function seed(page: Page) {
   await expect(page.getByTestId("save-status")).toHaveText("Saved");
 }
 async function selectFirst(page: Page) {
-  await page.evaluate(() => {
-    (window as any).agentFixture.explicitSelection = true;
-  });
+  const projectId = new URL(page.url()).searchParams.get("project")!;
+  const annotations = await (
+    await page.request.get(
+      `/api/v1/markdown-projects/${projectId}/documents/manuscript/annotations`,
+    )
+  ).json();
+  if (annotations.comments.some((c: any) => c.status === "open" && !c.question))
+    return;
   await visual(page).locator("p").first().click();
   await page.keyboard.press("Home");
   await page.keyboard.press("Shift+End");
   await page
     .getByRole("toolbar", { name: "Selection actions" })
-    .getByRole("button", { name: "Ask", exact: true })
+    .getByRole("button", { name: "Comment", exact: true })
     .click();
-  await expect(page.locator(".agent-context-chip")).toContainText(
-    "Selected text",
-  );
+  const dialog = page.getByRole("dialog", {
+    name: "Comments and locks",
+    exact: true,
+  });
+  await dialog.getByRole("textbox").fill("Revise this passage");
+  await dialog.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(dialog).toHaveCount(0);
 }
 async function agent(page: Page) {
   await page.getByRole("tab", { name: "Agent", exact: true }).click();
+}
+async function chooseModel(page: Page, engineId: string, modelId: string) {
+  await page
+    .getByRole("button", { name: "Provider and model", exact: true })
+    .click();
+  const menu = page.getByRole("dialog", {
+    name: "Provider and model",
+    exact: true,
+  });
+  await menu.locator(`[role="tab"][data-engine-id="${engineId}"]`).click();
+  await menu.getByTitle(modelId, { exact: true }).click();
 }
 async function send(page: Page, text: string) {
   await composer(page).fill(text);
@@ -135,7 +155,7 @@ test("EWA-AC01/04 selection proposal keeps its target across tabs and applies on
   await selectFirst(page);
   await agent(page);
   await expect(page.locator(".agent-context-chip")).toContainText(
-    "Selected text",
+    "Open comments: 1",
   );
   await hold(page, "hold");
   await send(page, "Revise this paragraph");
@@ -165,7 +185,7 @@ test("EWA-AC01/04 selection proposal keeps its target across tabs and applies on
     .click();
   await expect(visual(page)).toContainText("Revised 中文 paragraph.");
   await expect(visual(page)).toContainText("Second paragraph.");
-  expect((await calls(page, "send"))[0].body.attachment.selection.quote).toBe(
+  expect((await calls(page, "send"))[0].body.capturedSelection.quote).toBe(
     "First paragraph.",
   );
   expect((await calls(page, "apply")).length).toBe(1);
@@ -188,7 +208,7 @@ test("EWA-AC02 local edits and late apply preserve input", async ({ page }) => {
     .getByRole("button", { name: "Apply this change", exact: true })
     .click();
   await expect(page.locator(".agent-turn")).toContainText(
-    "The target document changed.",
+    "The saved document changed. Download your local text before refreshing.",
   );
   await expect(visual(page)).toContainText("Local change");
   expect(await calls(page, "apply")).toHaveLength(0);
@@ -240,7 +260,7 @@ test("EWA-AC03 stopped streams ignore late proposals; caret questions and explic
     page.getByText("Authoritative final reply", { exact: true }),
   ).toHaveCount(0);
   await hold(page, "hold", false);
-  await page.getByRole("button", { name: "Retry as a new turn" }).click();
+  await page.getByRole("button", { name: "Retry" }).click();
   await expect(
     page.getByText("Authoritative final reply", { exact: true }),
   ).toBeVisible();
@@ -263,19 +283,15 @@ test("WWP-AC02 global defaults and model changes preserve the current session", 
   await settings.getByRole("button", { name: "Close", exact: true }).click();
   await page.getByRole("button", { name: "New conversation" }).click();
   await expect(
-    page.getByRole("combobox", { name: "Provider and model" }),
-  ).toHaveValue(JSON.stringify(["claude", "sonnet"]));
+    page.getByRole("button", { name: "Provider and model" }),
+  ).toHaveAttribute("data-model-id", "sonnet");
   await send(page, "Question");
   await expect(
     page.getByText("Authoritative final reply", { exact: true }),
   ).toBeVisible();
-  await page
-    .getByRole("combobox", { name: "Provider and model" })
-    .selectOption(JSON.stringify(["codex", "openai.gpt-5.4"]));
+  await chooseModel(page, "codex", "openai.gpt-5.4");
   await expect(page.locator(".agent-turn")).toHaveCount(1);
-  await page
-    .getByRole("combobox", { name: "Provider and model" })
-    .selectOption(JSON.stringify(["codex", "openai.gpt-5.4-mini"]));
+  await chooseModel(page, "codex", "openai.gpt-5.4-mini");
   await send(page, "New model question");
   await expect(
     page.getByText("Authoritative final reply", { exact: true }),
@@ -295,10 +311,10 @@ test("EWA-AC02 a failed selected preflight save preserves local text and never s
 }) => {
   await setup(page);
   await seed(page);
+  await selectFirst(page);
   await visual(page).locator("p").first().click();
   await page.keyboard.press("End");
   await page.keyboard.type(" unsaved");
-  await selectFirst(page);
   await agent(page);
   await page.route("**/api/v1/markdown-projects/*", async (route) => {
     if (route.request().method() === "POST")
@@ -334,14 +350,8 @@ test("EWA-AC02 live locks reject Apply while keeping the proposal", async ({
   await page
     .locator(".markdown-editor-shell")
     .filter({ has: visual(page) })
-    .getByRole("button", { name: "Select block", exact: true })
+    .getByRole("button", { name: "Lock block", exact: true })
     .first()
-    .click();
-  await page
-    .getByRole("button", { name: "Block actions", exact: true })
-    .click();
-  await page
-    .getByRole("menuitem", { name: "Lock blocks (1)", exact: true })
     .click();
   await expect(page.locator(".markdown-lock-marker")).toHaveCount(1);
   await openReview(page);
@@ -428,7 +438,7 @@ test("EWA-AC04 IME Send waits, pins the original tab and keeps newer composer in
   const sent = (await calls(page, "send"))[0];
   expect(sent.body.instruction).toBe("修改所选文字");
   expect(sent.body.attachment.kind).toBe("manuscript");
-  expect(sent.body.attachment.selection.quote).toBe("First paragraph.");
+  expect(sent.body.capturedSelection.quote).toBe("First paragraph.");
   await expect(composer(page)).toHaveValue("A newer unsent question");
 });
 
@@ -471,7 +481,7 @@ test("EWA-AC05 checking repaired availability in Settings updates the visible co
   expect(await calls(page, "send")).toHaveLength(0);
 });
 
-test("EWA-AC03 stopping a later turn does not strand an earlier Apply acknowledgment", async ({
+test("EWA-AC03 stopping a later preflight does not strand an earlier Apply acknowledgment", async ({
   page,
 }) => {
   await setup(page);
@@ -493,7 +503,6 @@ test("EWA-AC03 stopping a later turn does not strand an earlier Apply acknowledg
     )
     .toBe(true);
   await closeReview(page);
-  await page.getByRole("button", { name: "Remove quote", exact: true }).click();
   await visual(page).locator("p").last().click();
   await page.keyboard.press("End");
   await expect(page.locator(".agent-context-chip")).toContainText(
@@ -501,10 +510,13 @@ test("EWA-AC03 stopping a later turn does not strand an earlier Apply acknowledg
   );
   await hold(page, "hold");
   await send(page, "Question while Apply settles");
-  await expect(page.getByText("Partial reply", { exact: true })).toBeVisible();
+  await expect(page.locator(".agent-turn").last()).toHaveAttribute(
+    "data-agent-status",
+    "running",
+  );
+  expect(await calls(page, "send")).toHaveLength(1);
   await page.getByRole("button", { name: "Stop", exact: true }).click();
   await release(page, "releaseApply");
-  await release(page);
   await expect(page.getByText("Applied", { exact: true })).toBeVisible();
   await expect(visual(page)).toContainText("Revised 中文 paragraph.");
   expect(await calls(page, "close")).toHaveLength(0);
@@ -552,10 +564,10 @@ test("EWA-AC02 source changes while the selected save is pending abort dispatch"
 }) => {
   await setup(page);
   await seed(page);
+  await selectFirst(page);
   await visual(page).locator("p").first().click();
   await page.keyboard.press("End");
   await page.keyboard.type(" unsaved");
-  await selectFirst(page);
   await agent(page);
   let releaseSave!: () => void,
     saving = false;
@@ -582,7 +594,7 @@ test("EWA-AC02 source changes while the selected save is pending abort dispatch"
   expect(await calls(page, "send")).toHaveLength(0);
 });
 
-test("EWA-AC01/04 source selections preserve surrounding raw Markdown bytes", async ({
+test("AWR-AC08 source questions preserve surrounding raw Markdown bytes", async ({
   page,
 }) => {
   await setup(page);
@@ -606,25 +618,36 @@ test("EWA-AC01/04 source selections preserve surrounding raw Markdown bytes", as
     .locator(".source-fallback .markdown-source-actions")
     .getByRole("button", { name: "Ask", exact: true })
     .click();
+  const comments = page.getByRole("dialog", {
+    name: "Manage comments",
+    exact: true,
+  });
+  await comments
+    .getByRole("textbox", { name: "Question", exact: true })
+    .fill("What supports this source claim?");
+  await comments
+    .getByRole("button", { name: "Save question", exact: true })
+    .click();
+  await comments.getByRole("button", { name: "Close", exact: true }).click();
   await agent(page);
-  await expect(page.locator(".agent-context-chip")).toContainText(
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(page.locator(".agent-turn")).toHaveAttribute(
+    "data-agent-status",
+    "completed",
+  );
+  await expect(page.locator(".agent-research-quote")).toContainText(
     "Original 中文.",
   );
-  await send(page, "Revise this source selection");
-  await openReview(page);
-  await page
-    .getByRole("button", { name: "Apply this change", exact: true })
-    .click();
-  await expect(page.getByText("Applied", { exact: true })).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "Review changes", exact: true }),
+  ).toHaveCount(0);
   const saved = await (
     await page.request.get(`/api/v1/markdown-projects/${project.projectId}`)
   ).json();
-  expect(saved.text).toBe(
-    raw.replace("Original 中文.", "Revised 中文 paragraph."),
-  );
+  expect(saved.text).toBe(raw);
 });
 
-test("AWR-AC02 ordinary selection keeps the explicitly attached Agent quote", async ({
+test("AWR-AC02 ordinary selection keeps the saved revision note at its original quote", async ({
   page,
 }) => {
   await setup(page);
@@ -634,11 +657,11 @@ test("AWR-AC02 ordinary selection keeps the explicitly attached Agent quote", as
   await page.keyboard.press("Home");
   await page.keyboard.press("Shift+End");
   await expect(page.locator(".agent-context-chip")).toContainText(
-    "First paragraph.",
+    "Open comments: 1",
   );
   await send(page, "Revise the attached passage");
   await expect.poll(() => calls(page, "send")).toHaveLength(1);
-  expect((await calls(page, "send"))[0].body.attachment.selection.quote).toBe(
+  expect((await calls(page, "send"))[0].body.capturedSelection.quote).toBe(
     "First paragraph.",
   );
 });
@@ -928,16 +951,16 @@ test("MAI-AC05: compact composer retains drafts across grouped model/provider ch
   await expect(
     page.getByText("Authoritative final reply", { exact: true }),
   ).toBeVisible();
-  const chooser = page.getByRole("combobox", {
+  const chooser = page.getByRole("button", {
     name: "Provider and model",
     exact: true,
   });
   await composer(page).fill("未发送的草稿：让幕雀飞过清晨的广场。");
-  await chooser.selectOption(JSON.stringify(["codex", "openai.gpt-5.4-mini"]));
+  await chooseModel(page, "codex", "openai.gpt-5.4-mini");
   await expect(composer(page)).toHaveValue(
     "未发送的草稿：让幕雀飞过清晨的广场。",
   );
-  await chooser.selectOption(JSON.stringify(["claude", "sonnet"]));
+  await chooseModel(page, "claude", "sonnet");
   await expect(composer(page)).toHaveValue(
     "未发送的草稿：让幕雀飞过清晨的广场。",
   );
@@ -954,9 +977,7 @@ test("MAI-AC05: compact composer retains drafts across grouped model/provider ch
   await expect(composer(page)).toHaveValue(
     "未发送的草稿：让幕雀飞过清晨的广场。",
   );
-  await expect(chooser).toHaveValue(
-    JSON.stringify(["codex", "openai.gpt-5.4"]),
-  );
+  await expect(chooser).toHaveAttribute("data-model-id", "openai.gpt-5.4");
   for (const width of [1280, 960]) {
     await page.setViewportSize({ width, height: 720 });
     if (width === 960)
@@ -969,9 +990,7 @@ test("MAI-AC05: compact composer retains drafts across grouped model/provider ch
     expect((await sendButton.boundingBox())!.width).toBeGreaterThanOrEqual(54);
     await expect(chooser).toBeInViewport();
   }
-  await chooser.selectOption(
-    JSON.stringify(["direct-api", "global-text-default"]),
-  );
+  await chooseModel(page, "direct-api", "global-text-default");
   await expect(
     page.getByRole("button", { name: "Send", exact: true }),
   ).toBeDisabled();
@@ -979,7 +998,7 @@ test("MAI-AC05: compact composer retains drafts across grouped model/provider ch
   await expect(
     page.getByRole("button", { name: "Generate Outline", exact: true }),
   ).toBeEnabled();
-  await chooser.selectOption(JSON.stringify(["codex", "openai.gpt-5.4"]));
+  await chooseModel(page, "codex", "openai.gpt-5.4");
   await hold(page, "hold");
   await page.getByRole("button", { name: "Send", exact: true }).click();
   const stop = page.getByRole("button", { name: "Stop", exact: true });

@@ -35,7 +35,9 @@ export function editorBlocks(doc: Node, source: string): EditorBlock[] {
     if (
       node.type.name === "heading" ||
       node.type.name === "listItem" ||
-      (node.type.name === "paragraph" && parent?.type.name === "doc")
+      (node.type.name === "paragraph" &&
+        parent?.type.name === "doc" &&
+        node.content.size > 0)
     ) {
       const item = node.type.name === "listItem";
       positions.push({

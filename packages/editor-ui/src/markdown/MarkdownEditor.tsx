@@ -42,20 +42,19 @@ export function MarkdownEditor({
   guard,
   selection,
   lock,
-  ask,
   comment,
   annotations,
 }: {
   projection: SourceProjection;
   guard?: (source: string) => boolean;
   lock?: (ranges: MarkdownRange[], source: string, locked?: boolean) => void;
-  ask?: () => void;
   comment?: (
     source: string,
     range: MarkdownRange,
     text: string,
     existing?: MarkdownComment,
     resolve?: boolean,
+    question?: boolean,
   ) => Promise<MarkdownComment | undefined>;
   annotations?: MarkdownAnnotations;
   selection?: (
@@ -63,6 +62,7 @@ export function MarkdownEditor({
     range: { start: number; end: number },
     source: string,
     explicit: boolean,
+    text?: string,
   ) => void;
   scope?: string;
   autofocus?: boolean;
@@ -112,6 +112,7 @@ export function MarkdownEditor({
     left: number;
     top: number;
     existing?: MarkdownComment;
+    question?: boolean;
   } | null>(null);
   const [notePosition, setNotePosition] = useState<{
     left: number;
@@ -415,7 +416,13 @@ export function MarkdownEditor({
       }
       capturedText.current =
         !empty && range.end > range.start ? { source, from, to, range } : null;
-      callbacks.current.selection(chosen, range, source, !empty);
+      callbacks.current.selection(
+        chosen,
+        range,
+        source,
+        !empty,
+        empty ? "" : editor.state.doc.textBetween(from, to, "\n", "\n"),
+      );
     } else {
       capturedText.current = null;
       callbacks.current.selection([], { start: 0, end: 0 }, source, !empty);
@@ -572,7 +579,7 @@ export function MarkdownEditor({
       top: Math.max(top, Math.min(coords.bottom + 6, bottom - height)),
     };
   }
-  function openNote(existing?: MarkdownComment) {
+  function openNote(existing?: MarkdownComment, question = existing?.question) {
     if (!editor || composing.current) return;
     const source = serialize(editor.state.doc);
     const { from, to } = editor.state.selection;
@@ -605,6 +612,7 @@ export function MarkdownEditor({
     setNote({
       source,
       range,
+      question: !!question,
       ...passage,
       ...placement(passage.to, 300, 244),
       ...(existing ? { existing } : {}),
@@ -637,6 +645,7 @@ export function MarkdownEditor({
           input,
           captured.existing,
           resolve,
+          captured.question,
         );
         if (editor?.isDestroyed || noteRef.current !== captured) return;
         if (noteTextRef.current !== input) {
@@ -848,18 +857,7 @@ export function MarkdownEditor({
           style={toolbar}
           onMouseDown={(event) => event.preventDefault()}
         >
-          <button
-            onClick={() => {
-              const captured = capturedText.current;
-              if (
-                editor &&
-                captured?.source === serialize(editor.state.doc) &&
-                editor.state.selection.from === captured.from &&
-                editor.state.selection.to === captured.to
-              )
-                ask?.();
-            }}
-          >
+          <button onClick={() => openNote(undefined, true)}>
             {t.markdownAsk}
           </button>
           <button onClick={() => openNote()}>{t.markdownCommentAction}</button>
@@ -874,20 +872,34 @@ export function MarkdownEditor({
             style={{ top: block.top, height: block.height }}
           >
             <button
-              aria-label={t.markdownSelectBlock}
-              title={`${t.markdownSelectBlock}${block.locked ? ` · ${t.markdownLocked}` : ""}: ${block.quote}`}
+              aria-label={
+                block.locked ? t.markdownUnlockBlock : t.markdownLockBlock
+              }
+              title={`${block.locked ? t.markdownUnlockBlock : t.markdownLockBlock}: ${block.quote}`}
               className={block.locked ? "markdown-lock-marker" : undefined}
               onMouseDown={(event) => event.preventDefault()}
-              aria-pressed={
-                blockSelection?.indices.includes(block.index) ?? false
-              }
-              onClick={(event) =>
-                pickBlock(
-                  block.index,
-                  event.shiftKey,
-                  event.ctrlKey || event.metaKey,
-                )
-              }
+              aria-pressed={block.locked}
+              onClick={(event) => {
+                if (event.shiftKey || event.ctrlKey || event.metaKey)
+                  pickBlock(
+                    block.index,
+                    event.shiftKey,
+                    event.ctrlKey || event.metaKey,
+                  );
+                else {
+                  chooseBlocks(null);
+                  lock(
+                    [
+                      {
+                        start: utf8Offset(block.source, block.range.start),
+                        end: utf8Offset(block.source, block.range.end),
+                      },
+                    ],
+                    block.source,
+                    !block.locked,
+                  );
+                }
+              }}
               onKeyDown={(event) => {
                 if (
                   event.key === "ArrowDown" ||
@@ -908,7 +920,7 @@ export function MarkdownEditor({
                 }
               }}
             >
-              <WorkspaceIcon name={block.locked ? "lock" : "menu"} />
+              <WorkspaceIcon name={block.locked ? "lock" : "unlock"} />
             </button>
           </div>
         ))}
@@ -917,7 +929,7 @@ export function MarkdownEditor({
           ? t.markdownBlocksDeleted.replace("{count}", String(deletedCount))
           : ""}
       </span>
-      {blockSelection && (
+      {blockSelection && blockSelection.indices.length > 1 && (
         <div className="markdown-block-selection-summary" role="status">
           {t.markdownBlocksSelected.replace(
             "{count}",
@@ -1031,7 +1043,7 @@ export function MarkdownEditor({
         <div
           className="markdown-inline-comment"
           role="dialog"
-          aria-label={t.markdownComments}
+          aria-label={note.question ? t.agentQuestion : t.markdownComments}
           style={notePosition ?? { left: note.left, top: note.top }}
           onKeyDown={(event) => {
             if (
@@ -1046,7 +1058,7 @@ export function MarkdownEditor({
           }}
         >
           <label>
-            {t.markdownCommentText}
+            {note.question ? t.agentQuestion : t.markdownCommentText}
             <textarea
               ref={noteInput}
               value={noteText}

@@ -3664,6 +3664,9 @@
         "status": {
           "type": "string",
           "enum": ["open", "resolved"]
+        },
+        "question": {
+          "type": "boolean"
         }
       }
     },
@@ -3749,6 +3752,9 @@
             },
             "text": {
               "type": "string"
+            },
+            "question": {
+              "type": "boolean"
             }
           }
         },
@@ -3820,6 +3826,23 @@
             },
             "text": {
               "type": "string"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action", "revision", "question"],
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": ["answerQuestion"]
+            },
+            "revision": {
+              "type": "string"
+            },
+            "question": {
+              "$ref": "#/definitions/MarkdownComment"
             }
           }
         }
@@ -3965,6 +3988,9 @@
         },
         "research": {
           "type": "boolean"
+        },
+        "questionId": {
+          "type": "string"
         }
       }
     },
@@ -4537,6 +4563,10 @@
         },
         "title": {
           "type": "string"
+        },
+        "questionIds": {
+          "type": "array",
+          "items": { "type": "string" }
         },
         "updatedAt": {
           "type": "integer"
