@@ -712,8 +712,13 @@ export function MarkdownEditor({
     editor.view.dispatch(editor.state.tr.setMeta("annotations", true));
     const measure = () => {
       if (!shell.current) return;
-      const source = serialize(editor.state.doc);
       const origin = shell.current.getBoundingClientRect();
+      // Hidden editors stay mounted, but their zero positions would stack the controls.
+      if (origin.height === 0) {
+        setGutter([]);
+        return;
+      }
+      const source = serialize(editor.state.doc);
       measureToolbar();
       const open = noteRef.current;
       if (open && open.source === source)
