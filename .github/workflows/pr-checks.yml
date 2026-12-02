@@ -1,0 +1,50 @@
+name: Pull request checks
+
+on:
+  pull_request:
+    branches: [main, "release/**"]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml
+    with:
+      full_browser: ${{ !github.event.pull_request.draft }}
+
+  image:
+    name: Verify Web images
+    needs: checks
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/verify-web-images
+
+  release_verify:
+    # A skipped check counts as passing in a ruleset, so drafts use a different name.
+    name: ${{ github.event.pull_request.draft && 'Release verification (draft)' || 'release-verify' }}
+    needs: [checks, image]
+    if: ${{ always() && !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require full checks and verified images
+        env:
+          CHECKS_RESULT: ${{ needs.checks.result }}
+          IMAGE_RESULT: ${{ needs.image.result }}
+        run: |
+          if [[ "$CHECKS_RESULT" != success || "$IMAGE_RESULT" != success ]]; then
+            echo "::error title=PR verification blocked::Foundation checks: $CHECKS_RESULT. Image verification: $IMAGE_RESULT."
+            exit 1
+          fi

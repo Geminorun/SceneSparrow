@@ -90,24 +90,24 @@ container is recreated so the rotation takes effect.
 
 ## Deployment and local verification
 
-`Private Web deployment` triggers on pushes to `release/**`, version-like `v*`
-tags and manual dispatch. `Foundation checks` runs on PRs targeting main/release
-branches and main pushes, testing the PR merge commit before integration.
-Local validation and review remain required before merging. Every run of the
-deployment workflow performs full checks, an AMD64 Docker build and the
-complete final-container smoke. The release helper fails closed on malformed
-versions, deleted/moved refs, mismatched app versions and failed ancestry checks.
+`Pull request checks` tests the candidate merge commit for PRs targeting main or
+a release branch. Ready PRs run full Foundation and image verification alongside
+local validation and review. `Private Web deployment` runs on pushes to
+`release/**`, version-like `v*` tags and manual dispatch. Its release helper
+rejects malformed versions, deleted or moved refs, mismatched application
+versions and failed ancestry checks.
 
-| Event/ref                     | Publish and deploy                                                              |
-| ----------------------------- | ------------------------------------------------------------------------------- |
-| PR targeting main/release     | Foundation checks only; no publication or deployment                            |
-| Task branch push without a PR | No automatic workflow run                                                       |
-| Main push                     | Foundation checks only; no publication or deployment                            |
-| `release/1.0.0` push          | Automatically to the single shared instance                                     |
-| `v1.0.0-rc.1` push            | Same instance, only on matching `release/1.0.0` history                         |
-| `v1.0.0` push                 | Formal release to that same instance, only on accepted main history             |
-| Manual dispatch, default      | Checks/build/smoke only, including feature branches and main                    |
-| Manual dispatch with deploy   | Valid release branch, stable tag or RC tag only; feature/untagged main rejected |
+| Event/ref                       | Verification or deployment                                                      |
+| ------------------------------- | ------------------------------------------------------------------------------- |
+| Draft PR targeting main/release | Fast Foundation checks only                                                     |
+| Ready PR targeting main/release | Full Foundation checks and two image builds with smoke tests                    |
+| Task branch push without a PR   | No automatic workflow run                                                       |
+| Main push                       | Foundation checks only; no publication or deployment                            |
+| `release/1.0.0` push            | Automatically to the single shared instance                                     |
+| `v1.0.0-rc.1` push              | Same instance, only on matching `release/1.0.0` history                         |
+| `v1.0.0` push                   | Formal release to that same instance, only on accepted main history             |
+| Manual dispatch, default        | Checks/build/smoke only, including feature branches and main                    |
+| Manual dispatch with deploy     | Valid release branch, stable tag or RC tag only; feature/untagged main rejected |
 
 Versions use strict `MAJOR.MINOR.PATCH` without leading zeroes; RC numbers start
 at 1. Other prerelease forms/build metadata are not deployment refs. The app
@@ -131,32 +131,32 @@ preview/staging environment or second port. Back up and assess candidate changes
 accordingly. Keep operator credentials in the compatible `web-production` GitHub
 Environment, which represents this single shared instance.
 
-The checks job calls the Foundation workflow with full browser regression enabled.
-PRs run the same contracts, formatting, types, unit/Rust tests, Clippy, builds
-and integration tests alongside the Web smoke suite. Failed browser runs upload
-`test-results/` (including traces and error
-contexts) for seven days. PR checks use read-only permissions and no deployment
-secrets. The **Release gate** requires the release policy and full Foundation
-checks to succeed. It reports their results as an error when blocked. The image
-job builds both Linux AMD64 images, runs the existing Web smoke and the real
-native DeepSeek isolation probe with a synthetic provider, then starts their
-release Compose pair with disposable volumes. The paired smoke checks missing
-credentials, saving a synthetic key without inference, Web saving after runner
-exit, and runner/Web restart. On an eligible publication event, it pushes the
-tested `web:<commit-sha>` and `deepseek:<commit-sha>` images under
-`ghcr.io/<lowercase-owner>/<lowercase-repository>/`.
+Foundation checks cover contracts, formatting, types, unit/Rust tests, Clippy,
+builds and integration tests. Drafts run the Web browser smoke suite. Ready PRs
+and the deployment workflow run all browser shards and the Markdown browser
+suite. Failed browser runs upload `test-results/`, including traces and error
+contexts, for seven days. PR runs use read-only permissions, and a newer run for
+the same PR cancels its superseded run.
+
+The PR and deployment workflows share a local action that builds both Linux
+AMD64 images, runs the Web smoke and the native DeepSeek isolation probe with a
+synthetic provider, then starts the release Compose pair with disposable
+volumes. The paired smoke checks missing credentials, saving a synthetic key
+without inference, Web saving after runner exit, and runner/Web restart.
+
+The production **Release gate** requires the release policy and full Foundation
+checks to succeed before image verification starts. On an eligible publication
+event, the image job pushes the tested `web:<commit-sha>` and
+`deepseek:<commit-sha>` images under `ghcr.io/<lowercase-owner>/<lowercase-repository>/`.
 Deployment receives both exact `@sha256:...` digests; there is no arbitrary image input
 or separate rebuild. Build-only manual runs do not log in or publish.
 Actions permissions are contents-read, packages-write only in the image job and
 packages-read for deployment. All deployment events use the same concurrency
 queue and environment; the helper never changes DNS, TLS or provider settings.
 
-Full checks run once in this workflow before deployment, even after a successful
-PR check, to verify the exact resulting release commit. Merging a task PR into a
-release branch starts it through the resulting release push. Require the
-`foundation` status from `Foundation checks` on main/release PRs and require the
-branch to be up to date. Deployment jobs run after merge and cannot serve as PR
-checks. Workflow files alone do not configure these GitHub branch protections.
+The production workflow repeats full verification on the exact resulting release
+commit. Merging a task PR into a release branch starts it through the release
+push.
 
 Local equivalent (Docker required):
 
@@ -212,6 +212,19 @@ clear it and rotate the operator secret if access must be revoked.
 Selected-text research can use operator-provided project reference files and an
 optional `SCENESPARROW_RESEARCH_SEARCH_URL`. See [research sources](research-sources.md)
 for the supported SearXNG/JSON endpoint, query privacy boundary, and retrieval limits.
+
+### Required PR check
+
+`release-verify` passes only when the ready PR's full Foundation suite and
+image verification both succeed. Drafts use a separate status name because
+GitHub can treat a skipped required check as successful.
+
+Once a ready PR has reported a successful `release-verify`, open **Settings →
+Rules → Rulesets** and create an active branch ruleset targeting
+`release/1.0.0`. Require a pull request before merging and enable **Require
+status checks to pass**. Select `release-verify` from **GitHub Actions** and
+enable **Require branches to be up to date before merging**. Leave the bypass
+list empty. Use this configuration on `release/1.0.0` for the first rollout.
 
 ## Bundled DeepSeek Harness
 

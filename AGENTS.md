@@ -161,11 +161,13 @@
   Versioned release branches are integration branches, not isolated deployments.
   There is one shared Web deployment at `https://scene.mindreview.me`, host port
   8070; release pushes, optional RC tags and formal tags replace that same instance
-  and operate on the same data. PRs targeting main/release branches and main
-  pushes run Foundation checks. Require its `foundation` status before merging;
-  local validation and root review remain required. Release pushes and version
-  tags reuse those full checks before deployment through the Web workflow. Manual
-  dispatch defaults to checks/build/smoke and supports main without deployment.
+  and operate on the same data. Draft PRs targeting main/release branches and
+  main pushes run the fast Foundation checks. Before merging a ready PR, require
+  `release-verify` on its current candidate merge commit, plus local validation
+  and root review. The check requires full Foundation checks and both Web release
+  image smoke tests. Release pushes and version tags repeat verification on the
+  exact release commit before publication. Manual dispatch defaults to
+  checks/build/smoke and supports main without deployment.
   See ADR 0004 and the deployment runbook before changing release policy.
 - Cloud tasks already have isolated checkouts. Use the existing checkout; do not
   create a Git worktree unless the user explicitly requests one.
