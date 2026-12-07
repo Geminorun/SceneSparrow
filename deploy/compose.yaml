@@ -53,6 +53,7 @@ services:
     cpus: 2
     volumes:
       - writing-agent:/run/writing-agent
+      - project:/data/project
 secrets:
   operator_auth:
     file: ${OPERATOR_AUTH_FILE:?Set the operator secret file path}

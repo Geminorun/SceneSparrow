@@ -59,10 +59,6 @@ where
             post(cancel),
         )
         .route(
-            "/v1/markdown-projects/{project}/agent/sessions/{session}/turns/{turn}/apply",
-            post(apply),
-        )
-        .route(
             "/v1/markdown-projects/{project}/agent/sessions/{session}/turns/{turn}/request",
             get(request_details),
         )
@@ -161,36 +157,17 @@ async fn cancel(
 ) -> Response {
     execute(state, move |s| s.cancel(&project, &session, &turn)).await
 }
-async fn apply(
-    State(state): State<Arc<AgentState>>,
-    Path((project, session, turn)): Path<(String, String, String)>,
-    body: std::result::Result<Json<AgentApply>, JsonRejection>,
-) -> Response {
-    let Ok(Json(body)) = body else {
-        return error("AGENT_REQUEST_INVALID");
-    };
-    execute(state, move |s| {
-        s.apply_scope(
-            &project,
-            &session,
-            &turn,
-            &body.proposal_id,
-            body.scope_id.as_deref(),
-        )
-    })
-    .await
-}
 async fn send(
     State(state): State<Arc<AgentState>>,
     Path((project, session)): Path<(String, String)>,
-    body: std::result::Result<Json<AgentSendTurn>, JsonRejection>,
+    body: std::result::Result<Json<AgentWorkspaceSendTurn>, JsonRejection>,
 ) -> Response {
     let Ok(Json(body)) = body else {
         return error("AGENT_REQUEST_INVALID");
     };
     let runner = state.clone();
     execute(state, move |s| {
-        let (turn, dispatch) = s.start(&project, &session, body)?;
+        let (turn, dispatch) = s.start_workspace(&project, &session, body)?;
         if let Some(dispatch) = dispatch {
             match runner.runs.clone().try_acquire_owned() {
                 Ok(slot) => {
@@ -205,7 +182,7 @@ async fn send(
                             result = &mut task => {
                                 if result.is_err() { let _ = sessions.release_dispatch(&project, &session, &turn_id); let _ = sessions.finish(&project, &session, &turn_id, Err("AGENT_INTERRUPTED")); }
                             }
-                            _ = tokio::time::sleep(TURN_TIMEOUT) => { let _ = sessions.finish(&project, &session, &turn_id, Err("AGENT_TIMEOUT")); }
+                            _ = tokio::time::sleep(TURN_TIMEOUT + Duration::from_secs(20)) => { let _ = sessions.finish(&project, &session, &turn_id, Err("AGENT_TIMEOUT")); }
                         }
                     });
                 }

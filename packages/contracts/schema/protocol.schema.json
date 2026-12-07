@@ -4179,6 +4179,9 @@
         },
         "modelId": {
           "type": "string"
+        },
+        "workspace": {
+          "$ref": "#/definitions/AgentWorkspace"
         }
       }
     },
@@ -4941,6 +4944,67 @@
               "type": "null"
             }
           ]
+        },
+        "engineId": {
+          "type": "string"
+        },
+        "modelId": {
+          "type": "string"
+        }
+      }
+    },
+    "MarkdownDocumentRevision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "revision", "error"],
+      "properties": {
+        "kind": {
+          "$ref": "#/definitions/MarkdownDocumentKind"
+        },
+        "revision": {
+          "type": ["string", "null"]
+        },
+        "error": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "AgentWorkspace": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["manuscriptRevision", "outlineRevision"],
+      "properties": {
+        "manuscriptRevision": {
+          "type": "string"
+        },
+        "outlineRevision": {
+          "type": ["string", "null"]
+        },
+        "confirmationTurnId": {
+          "type": "string"
+        }
+      }
+    },
+    "AgentWorkspaceSendTurn": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "requestId",
+        "instruction",
+        "workspace",
+        "engineId",
+        "modelId"
+      ],
+      "properties": {
+        "requestId": {
+          "type": "string"
+        },
+        "instruction": {
+          "type": "string",
+          "maxLength": 16384
+        },
+        "workspace": {
+          "$ref": "#/definitions/AgentWorkspace"
         },
         "engineId": {
           "type": "string"

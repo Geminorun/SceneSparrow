@@ -394,36 +394,36 @@ test("AWR-AC06 grouped replacements preserve BOM, CRLF and all bytes between kno
   );
 });
 
-test("WWP-AC05 HTTP apply sends only the proposal and optional stable scope identity", async () => {
+test("DFA-AC04 workspace HTTP send forwards only chat and per-turn safety metadata without retry", async () => {
   const original = globalThis.fetch;
   const calls = [];
-  globalThis.fetch = async (_url, options) => {
-    calls.push(JSON.parse(options.body));
+  globalThis.fetch = async (url, options) => {
+    calls.push({ url, body: JSON.parse(options.body) });
     return new Response(
-      JSON.stringify({
-        projectId: "project",
-        kind: "outline",
-        revision: "next",
-        proposalId: "proposal",
-        appliedScopeIds: ["scope-a"],
-        complete: false,
-      }),
-      { headers: { "content-type": "application/json" } },
+      JSON.stringify({ code: "AGENT_WORKSPACE_UNAVAILABLE" }),
+      { status: 422, headers: { "content-type": "application/json" } },
     );
   };
   try {
     const client = createHttpClient("http://local").agent;
-    const progress = await client.apply(
-      "project",
-      "session",
-      "turn",
-      "proposal",
-      "scope-a",
+    const body = {
+      requestId: "request",
+      instruction: "Please plan an edit",
+      engineId: "deepseek",
+      modelId: "model",
+      workspace: { manuscriptRevision: "saved", outlineRevision: null },
+    };
+    await assert.rejects(
+      client.send("project", "session", body),
+      /AGENT_WORKSPACE_UNAVAILABLE/,
     );
-    assert.deepEqual(calls[0], { proposalId: "proposal", scopeId: "scope-a" });
-    assert.equal(progress.complete, false);
-    await client.apply("project", "session", "turn", "proposal");
-    assert.deepEqual(calls[1], { proposalId: "proposal" });
+    assert.deepEqual(calls, [
+      {
+        url: "http://local/v1/markdown-projects/project/agent/sessions/session/turns",
+        body,
+      },
+    ]);
+    assert.equal(client.apply, undefined);
   } finally {
     globalThis.fetch = original;
   }

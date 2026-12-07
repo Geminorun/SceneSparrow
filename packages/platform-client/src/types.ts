@@ -6,13 +6,12 @@ import type {
   VideoRequestChange,
   VideoDecision,
   AgentCreateSession,
-  AgentSendTurn,
   AgentSession,
   AgentTurn,
-  AgentApplyResult,
   AgentEvent,
   MarkdownProject,
   MarkdownDocument,
+  MarkdownDocumentRevision,
   MarkdownAnnotations,
   MarkdownAnnotationAction,
   MarkdownScopedAction,
@@ -105,20 +104,13 @@ export interface ExternalWritingClient {
   send(
     projectId: string,
     sessionId: string,
-    request: AgentSendTurn,
+    request: import("@scenesparrow/contracts").AgentWorkspaceSendTurn,
   ): Promise<AgentTurn>;
   cancel(
     projectId: string,
     sessionId: string,
     turnId: string,
   ): Promise<AgentTurn>;
-  apply(
-    projectId: string,
-    sessionId: string,
-    turnId: string,
-    proposalId: string,
-    scopeId?: string,
-  ): Promise<AgentApplyResult>;
   stream(
     projectId: string,
     sessionId: string,
@@ -174,6 +166,7 @@ export interface PlatformClient {
       kind: MarkdownDocumentKind,
       action: MarkdownScopedApply,
     ): Promise<MarkdownDocument>;
+    revisions(id: string): Promise<MarkdownDocumentRevision[]>;
     readDocument(
       id: string,
       kind: MarkdownDocumentKind,

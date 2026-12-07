@@ -1,4 +1,4 @@
-// Injected by Playwright at the renderer entry; this module is never in a product bundle.
+// Playwright-only native workspace fixture; the product bundle never imports this module.
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { App } from "../../packages/editor-ui/src/app/App";
@@ -8,31 +8,52 @@ import {
 } from "../../packages/platform-client/src/index";
 import type {
   AgentSession,
-  AgentSendTurn,
   AgentTurn,
-  AgentEvent,
 } from "../../packages/contracts/src/index";
 import "../../packages/editor-ui/src/styles.css";
 
 const client = createHttpClient();
-const sessions = new Map<string, AgentSession>();
-const inputs = new Map<string, AgentSendTurn>();
-const receipts = new Map<string, any>();
+const sessions = new Map<string, AgentSession>(
+  JSON.parse(localStorage.getItem("workspace-agent-fixture") ?? "[]"),
+);
 const currentIds = new Map<string, string | null>();
+const persist = () =>
+  localStorage.setItem(
+    "workspace-agent-fixture",
+    JSON.stringify([...sessions]),
+  );
 const fixture = {
   calls: [] as { type: string; body?: any }[],
-  release: null as (() => void) | null,
   hold: false,
-  available: true,
+  release: null as (() => void) | null,
   holdSend: false,
   releaseSend: null as (() => void) | null,
-  holdApply: false,
-  releaseApply: null as (() => void) | null,
   holdCreate: false,
   releaseCreate: null as (() => void) | null,
+  available: true,
+  failureCode: "AGENT_UNAVAILABLE",
 };
 (window as any).agentFixture = fixture;
 const agent: ExternalWritingClient = {
+  async requestDetails(projectId, sessionId, turnId) {
+    const turn = sessions
+      .get(sessionId)!
+      .turns.find((turn) => turn.id === turnId)!;
+    return {
+      projectId,
+      sessionId,
+      turnId,
+      status: turn.status,
+      request: turn.workspace
+        ? null
+        : {
+            engineId: "codex",
+            modelId: "openai.gpt-5.4",
+            instructions: "Historical application instructions",
+            text: "Historical captured source",
+          },
+    };
+  },
   async history(projectId) {
     return {
       currentId: currentIds.get(projectId) ?? null,
@@ -43,11 +64,11 @@ const agent: ExternalWritingClient = {
   },
   async conversationAction(projectId, id, action) {
     if (action.action === "new") currentIds.set(projectId, null);
-    else if (action.action === "open") currentIds.set(projectId, id);
-    else if (action.action === "rename") sessions.get(id)!.title = action.value;
-    else if (action.action === "discard")
-      sessions.get(id)!.turns.find((t) => t.id === action.value)!.outcome =
-        "discarded";
+    if (action.action === "open") currentIds.set(projectId, id);
+    if (action.action === "rename") {
+      sessions.get(id)!.title = action.value;
+      persist();
+    }
   },
   async catalog() {
     fixture.calls.push({ type: "catalog" });
@@ -75,7 +96,7 @@ const agent: ExternalWritingClient = {
       await new Promise<void>((resolve) => {
         fixture.releaseCreate = resolve;
       });
-    const session = {
+    const session: AgentSession = {
       id: crypto.randomUUID(),
       projectId,
       engineId: request.engineId,
@@ -87,6 +108,7 @@ const agent: ExternalWritingClient = {
       generations: [],
     };
     sessions.set(session.id, session);
+    persist();
     return session;
   },
   async read(_, id) {
@@ -94,70 +116,51 @@ const agent: ExternalWritingClient = {
   },
   async close(_, id) {
     fixture.calls.push({ type: "close", body: id });
-    sessions.delete(id);
   },
-  async send(projectId, id, input) {
-    const annotations = await client.markdownProjects!.annotations(
-      projectId,
-      input.attachment.kind,
+  async send(projectId, id, request) {
+    if (!("workspace" in request))
+      throw Error("Legacy snapshot dispatch is forbidden");
+    fixture.calls.push({ type: "send", body: request });
+    const session = sessions.get(id)!;
+    const duplicate = session.turns.find(
+      (t) => t.requestId === request.requestId,
     );
-    const comments = annotations.comments.filter(
-      (c) => c.status === "open" && !c.question,
-    );
-    const scopes = comments
-      .filter(
-        (c) => c.anchor.resolvedStart !== null && c.anchor.resolvedEnd !== null,
-      )
-      .map((c) => ({
-        id: c.id,
-        commentIds: [c.id],
-        selection: {
-          range: { start: c.anchor.resolvedStart!, end: c.anchor.resolvedEnd! },
-          quote: c.anchor.quote,
-        },
-      }));
-    fixture.calls.push({
-      type: "send",
-      body: { ...input, capturedSelection: scopes[0]?.selection },
-    });
+    if (duplicate) return duplicate;
     const turn: AgentTurn = {
       id: crypto.randomUUID(),
       createdAt: Date.now(),
-      requestId: input.requestId,
-      instruction: input.instruction,
-      attachment: input.attachment,
+      requestId: request.requestId,
+      engineId: request.engineId,
+      modelId: request.modelId,
+      instruction: request.instruction,
+      workspace: request.workspace,
+      context: {
+        projectId,
+        kind: "manuscript",
+        revision: null,
+        sourceDigest: "",
+        selection: null,
+      },
+      attachment: {
+        kind: "manuscript",
+        revision: null,
+        sourceDigest: "",
+        selection: null,
+        buffer: null,
+      },
+      status: "running",
+      errorCode: null,
+      proposal: null,
       reply: "",
       outcome: null,
       applyResult: null,
       applyError: null,
-      status: "running",
-      errorCode: null,
-      proposal: null,
-      context: {
-        projectId,
-        kind: input.attachment.kind,
-        revision: input.attachment.revision,
-        sourceDigest: input.attachment.sourceDigest,
-        selection: input.attachment.selection,
-        ...(input.attachment.research
-          ? { research: { status: "unavailable", sources: [] } as const }
-          : {}),
-        ...(scopes.length
-          ? {
-              batch: {
-                comments,
-                scopes,
-                unresolved: [],
-                locks: annotations.locks,
-              },
-            }
-          : {}),
-      },
     };
-    sessions.get(id)!.turns.push(turn);
-    sessions.get(id)!.title ||= input.instruction.slice(0, 60);
+    session.turns.push(turn);
+    session.title ||= request.instruction.slice(0, 60);
+    session.updatedAt = Date.now();
     currentIds.set(projectId, id);
-    inputs.set(turn.id, input);
+    persist();
     if (fixture.holdSend)
       await new Promise<void>((resolve) => {
         fixture.releaseSend = resolve;
@@ -165,109 +168,49 @@ const agent: ExternalWritingClient = {
     return turn;
   },
   async cancel(_, id, turnId) {
-    fixture.calls.push({ type: "cancel" });
     const turn = sessions.get(id)!.turns.find((t) => t.id === turnId)!;
     turn.status = "cancelled";
+    fixture.release?.();
+    persist();
     return turn;
   },
-  async stream(projectId, sessionId, turnId, _, handler, signal) {
-    const turn = sessions.get(sessionId)!.turns.find((t) => t.id === turnId)!;
-    let sequence = 0;
-    const emit = (event: any) =>
-      handler({
-        projectId,
-        sessionId,
-        turnId,
-        sequence: ++sequence,
-        ...event,
-      } as AgentEvent);
-    emit({ type: "text", text: "Partial reply" });
-    emit({ type: "progress", text: "Checking selection" });
+  async stream(projectId, id, turnId, _, emit, signal) {
+    const turn = sessions.get(id)!.turns.find((t) => t.id === turnId)!;
+    const scope = { projectId, sessionId: id, turnId };
+    emit({ type: "progress", sequence: 1, ...scope, text: "agentWorking" });
     if (fixture.hold)
       await new Promise<void>((resolve) => {
         fixture.release = resolve;
+        signal.addEventListener("abort", () => resolve(), { once: true });
       });
-    // Deliberately deliver after abort too, to exercise the component's scope fence.
-    const input = inputs.get(turnId)!;
-    if (turn.context.batch?.scopes.length) {
-      turn.proposal = {
-        id: crypto.randomUUID(),
-        context: turn.context,
-        text: "",
-        batch: {
-          changes: turn.context.batch.scopes.map((scope) => ({
-            scopeId: scope.id,
-            text: "Revised 中文 paragraph.",
-          })),
-          unresolved: [],
-        },
-      };
-      emit({ type: "proposal", proposal: turn.proposal });
+    if (signal.aborted) return;
+    if (turn.status !== "cancelled") {
+      if (turn.workspace?.confirmationTurnId) {
+        const response = await fetch("/__fixture/workspace-write", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ projectId, instruction: turn.instruction }),
+        });
+        if (!response.ok) throw Error("Fixture disk write failed");
+        turn.reply = "Saved manuscript.md through native file tools.";
+      } else
+        turn.reply = turn.instruction.includes("Question")
+          ? "Answer from the project files."
+          : "Plan: update manuscript.md after your confirmation.";
+      turn.status = turn.instruction.includes("fail") ? "failed" : "completed";
+      turn.errorCode = turn.status === "failed" ? fixture.failureCode : null;
     }
+    persist();
     emit({
       type: "final",
-      status: "completed",
-      reply: "Authoritative final reply",
-      errorCode: null,
+      sequence: 2,
+      ...scope,
+      status: turn.status,
+      reply: turn.reply,
+      errorCode: turn.errorCode,
     });
-    if (turn.status !== "cancelled") {
-      turn.status = "completed";
-      turn.reply = "Authoritative final reply";
-    }
-  },
-  async apply(projectId, sessionId, turnId, proposalId) {
-    fixture.calls.push({ type: "apply", body: sessionId });
-    if (!sessions.has(sessionId)) throw new Error("AGENT_SESSION_CLOSED");
-    if (receipts.has(proposalId)) return receipts.get(proposalId);
-    const turn = sessions.get(sessionId)!.turns.find((t) => t.id === turnId)!;
-    const input = inputs.get(turnId)!;
-    const attachment = input.attachment,
-      selection = turn.context.batch!.scopes[0]!.selection;
-    const doc = await client.markdownProjects!.readDocument(
-      projectId,
-      attachment.kind,
-    );
-    const bytes = new TextEncoder().encode(doc.text),
-      decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-    if (
-      doc.revision !== attachment.revision ||
-      decoder.decode(
-        bytes.subarray(selection.range.start, selection.range.end),
-      ) !== selection.quote
-    )
-      throw new Error("MARKDOWN_CONFLICT");
-    const text =
-      decoder.decode(bytes.subarray(0, selection.range.start)) +
-      turn.proposal!.batch!.changes[0]!.text +
-      decoder.decode(bytes.subarray(selection.range.end));
-    const saved = await client.markdownProjects!.saveDocument(
-      projectId,
-      attachment.kind,
-      { revision: doc.revision, text },
-    );
-    for (const comment of turn.context.batch!.comments) {
-      await client.markdownProjects!.annotate(projectId, attachment.kind, {
-        action: "resolve",
-        id: comment.id,
-      });
-    }
-    if (fixture.holdApply)
-      await new Promise<void>((resolve) => {
-        fixture.releaseApply = resolve;
-      });
-    const result = {
-      projectId,
-      sessionId,
-      turnId,
-      proposalId,
-      revision: saved.revision!,
-      kind: attachment.kind,
-      appliedScopeIds: turn.context.batch!.scopes.map((scope) => scope.id),
-      complete: true,
-    };
-    receipts.set(proposalId, result);
-    return result;
   },
 };
-client.agent = agent;
-createRoot(document.getElementById("root")!).render(<App client={client} />);
+createRoot(document.getElementById("root")!).render(
+  <App client={{ ...client, agent }} />,
+);

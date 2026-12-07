@@ -206,9 +206,12 @@
   and machine-specific paths. Inject infrastructure through explicit interfaces.
 - Use `packages/contracts` JSON Schema as the protocol source of truth and derive
   TypeScript/Rust protocol types. Do not duplicate business rules in contracts.
-- Only the core writes authoritative project state. Agent and render workers
-  receive versioned inputs and submit candidate results; they do not write project
-  databases, lock records, or approved artifacts directly.
+- The core owns project databases, lock/comment records and approved artifacts.
+  In the default file-backed Web workspace, the managed writing Agent reads the
+  project directory and may write only `manuscript.md` and `outline.md` for an
+  explicitly confirmed conversation turn. The core fences competing app saves;
+  the editor reconciles saved files. Other Agent and render consumers retain
+  versioned inputs and candidate results. See `docs/specs/direct-file-agent.md`.
 - Keep the seven business modules within the modular core. Add services or a
   different database only for an explicit requirement and record the decision.
 - Keep shared AI configuration, execution, credentials, and provider adapters

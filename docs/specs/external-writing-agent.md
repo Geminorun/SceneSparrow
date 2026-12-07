@@ -1,5 +1,9 @@
 # External writing Agent and Claudian port
 
+The [direct-file Agent spec](direct-file-agent.md) supersedes the live Web
+conversation's injected context, scoped proposals and Apply controls. Historical
+sessions remain readable; independent non-chat authoring keeps its own routes.
+
 Status — Web implementation in PR #30. Hosted-provider validation is pending.
 
 ## Scope and references

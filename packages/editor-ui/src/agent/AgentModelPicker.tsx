@@ -7,11 +7,15 @@ import { AgentProviderIcon } from "./AgentProviderIcon";
 // Claudian's compact chip and provider/model layout; see THIRD_PARTY_NOTICES.md.
 export function AgentModelPicker({
   catalog,
+  disabled = false,
+  workspaceOnly = false,
   choice,
   change,
   t,
 }: {
   catalog: AgentCatalog;
+  disabled?: boolean;
+  workspaceOnly?: boolean;
   choice: { engineId: string; modelId: string };
   change: (choice: { engineId: string; modelId: string }) => void;
   t: typeof en;
@@ -26,12 +30,16 @@ export function AgentModelPicker({
   const menu = useCommandMenu(root, open, setOpen);
   const providers = [
     ...catalog.engines,
-    {
-      id: "direct-api",
-      label: t.markdownAiWriting,
-      available: true,
-      models: [{ id: "global-text-default", label: t.aiDefaultModels }],
-    },
+    ...(!workspaceOnly
+      ? [
+          {
+            id: "direct-api",
+            label: t.markdownAiWriting,
+            available: true,
+            models: [{ id: "global-text-default", label: t.aiDefaultModels }],
+          },
+        ]
+      : []),
   ];
   const selected = providers.find((item) => item.id === choice.engineId);
   const selectedModel = selected?.models.find(
@@ -45,7 +53,7 @@ export function AgentModelPicker({
     provider === choice.engineId &&
     browsed?.models.some((item) => item.id === choice.modelId);
   useEffect(() => {
-    if (!open) return;
+    if (!open || disabled) return;
     const options =
       popup.current?.querySelectorAll<HTMLButtonElement>('[role="option"]');
     const checked = popup.current?.querySelector<HTMLButtonElement>(
@@ -57,6 +65,7 @@ export function AgentModelPicker({
     (target ?? popup.current)?.focus();
   }, [open]);
   function show(last = false) {
+    if (disabled) return;
     setProvider(choice.engineId);
     focusLast.current = last;
     menu.setOpen(true);
@@ -72,6 +81,7 @@ export function AgentModelPicker({
     >
       <button
         ref={trigger}
+        disabled={disabled}
         className="quiet-button agent-model-trigger"
         aria-label={t.agentProviderModel}
         title={`${selected?.label ?? choice.engineId} · ${selectedModel?.label ?? t.agentNoModels}`}

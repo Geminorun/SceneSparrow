@@ -1,8 +1,11 @@
 # Isolated DeepSeek writing runner
 
 The Linux Web release starts the official `dsh` CLI in a dedicated container.
-It is the default Agent for new Web configurations. SceneSparrow owns all
-document writes. The [Web deployment guide](web-deployment.md) covers the
+It is the default Agent for new Web configurations. The workspace conversation
+uses native file tools on the authorized project directory. Only an explicitly
+confirmed turn can write `manuscript.md` and `outline.md`; ordinary discussion
+and planning are read-only. Other text-only authoring consumers retain their
+application-owned writes. The [Web deployment guide](web-deployment.md) covers the
 paired images and operator settings. Hosted inference remains a release gate.
 
 ## Start a standalone development runner
@@ -33,8 +36,12 @@ verify the processes have stopped before removing stale sockets and restarting.
 
 The native container has a read-only root, no capabilities, no new privileges,
 no network interfaces except loopback, a 128 MiB scratch tmpfs, a 768 MiB memory
-limit, 128 PIDs and two CPUs. Its only host mount is this private socket directory.
-It receives no application/user directories, Docker socket, vault, master key,
+limit, 128 PIDs and two CPUs. The release also mounts the shared project volume
+at `/data/project`, in addition to the private socket directory. Native tools
+allow only six named text files in the authorized project and exclude private
+conversation metadata and sibling projects; only the two Markdown files can be
+written with a per-turn grant. Standalone launchers that need workspace access
+must use the same trusted project mount. It receives no Docker socket, vault, master key,
 operator credential or inherited application environment. Runtime storage and
 credentials disappear when the connection or container ends.
 
@@ -147,3 +154,35 @@ Source reference: upstream ACP documentation at
 [`4b399c39a6d1479cd84ca591b4d7c88e24d38a96`](https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/bundle/acp-app/README.zh.md).
 The installed package's effective behavior, rather than its generic default
 profile, determines the restrictions verified here.
+
+## Explicit managed workspace turns
+
+DFA-T02 adds an internal `WritingAgent::run_workspace` port; the normal Agent
+pane handoff remains DFA-T03. Legacy text consumers above keep the same profile
+and protocol. Only DeepSeek currently implements the workspace port.
+
+The private handshake may additionally contain
+`"workspace": { "projectId": "<canonical-project-uuid>", "write": false }`.
+The bridge validates that project's manifest in the existing Compose project
+volume and advertises `workspaceVersion: 1`. Its sole admitted session CWD is
+`/data/project/markdown-projects/<canonical-project-uuid>`. No document text is
+carried by this grant. Prompts carry only the user's instruction and the current
+conversation. Runners without the explicit capability fail unavailable before
+any prompt. The standalone text launcher does not mount a project volume.
+
+Read-only turns expose `read_file` for manuscript, outline, manifest, locks,
+comments and project guidance. Set `write: true` only after conversation
+confirmation and the caller's save/fence boundary; then `write_file` and
+`edit_file` can atomically replace only `manuscript.md` and `outline.md`.
+`read_file` returns bounded windows with `next_offset` continuation. Exact
+basenames, verified directory handles, no-follow regular-file checks, bounded
+UTF-8 and pre-replacement checks constrain access. There is no shell, MCP,
+credential mount or app-data mount. The named project volume remains a trusted
+single-operator deployment boundary; this is not multi-user OS isolation.
+
+Finish every managed connection with the bridge-owned `workspace/stop` request.
+Its `writerStopped: true` result is sent only after terminating and reaping the
+native process. The Rust adapter waits for that receipt after success, failure
+and cancellation. `AGENT_WORKSPACE_STOP_UNCONFIRMED` means a future caller must
+retain its write fence until writer shutdown is independently established.
+See [runtime evidence and validation limits](validation/direct-file-runtime.md).

@@ -164,11 +164,6 @@ export function createHttpClient(baseUrl = "/api"): PlatformClient {
           undefined,
           "POST",
         ),
-      apply: (project, session, turn, proposalId, scopeId) =>
-        request(`${agentPath(project, session, turn)}/apply`, {
-          proposalId,
-          ...(scopeId === undefined ? {} : { scopeId }),
-        }),
       stream: (projectId, sessionId, turnId, after, handler, signal) =>
         streamAgentEvents(
           `${baseUrl}${agentPath(projectId, sessionId, turnId)}/events`,
@@ -240,6 +235,8 @@ export function createHttpClient(baseUrl = "/api"): PlatformClient {
           `/v1/markdown-projects/${encodeURIComponent(id)}/documents/${kind}/scoped/apply`,
           body,
         ),
+      revisions: (id) =>
+        request(`/v1/markdown-projects/${encodeURIComponent(id)}/revisions`),
       readDocument: (id, kind) =>
         request(
           `/v1/markdown-projects/${encodeURIComponent(id)}/documents/${kind}`,

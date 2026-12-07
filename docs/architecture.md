@@ -213,7 +213,15 @@ and tested.
 
 ## Web writing runtimes
 
-The Web application owns the Agent session and guarded Markdown writer.
+The Web application owns bounded Agent conversation persistence and a per-project
+managed-write lease. The default file-backed Web Agent conversation sends only
+human instructions and recent current-Agent chat to the workspace runtime; project
+text and edits travel through the project directory. A typed confirmation tied to
+the latest completed same-Agent reply and both saved document revisions enables
+native writes for that turn. The normal Web `/turns` route rejects legacy snapshot
+requests, and its proposal Apply route is removed. Historical snapshots, receipts
+and captured request details remain readable; unrelated non-chat authoring routes
+retain their existing consumers.
 `crates/infrastructure/src/codex_agent.rs` connects to a private Unix socket.
 The isolated Linux runner launches Codex App Server over stdio with separate
 credentials and scratch space. The authenticated catalog checks the account
@@ -223,4 +231,28 @@ The [DeepSeek runner](deepseek-writing-runner.md) runs pinned native ACP with
 a writing-only profile. The Linux Web release pairs the two images and shares
 one private socket volume with the runner. The Web supervisor owns the fixed
 DeepSeek Messages relay. Web readiness is independent of runner connectivity.
-The native adapter uses the existing vault and document write boundary.
+The native adapter uses the existing vault. A supported native workspace runner
+reads only the named project files through its file tools and may write only
+`manuscript.md` and `outline.md` when that connection has a write grant. The runner
+also mounts the project volume; credentials and sibling project access remain
+outside its tool authority. Codex workspace editing remains unavailable until
+its filesystem restrictions are verified.
+
+Browser composition settles and both editor buffers save before workspace dispatch.
+The backend rechecks both revisions and acquires a private conversation runtime
+lease under the existing Markdown writer guard immediately before a confirmed
+native run. All app Markdown writes check that lease. Definitive native exit
+releases only the owning turn's lease; an unconfirmed stop leaves a 150-second
+quarantine beyond the runner's absolute 125-second lifetime. The single bounded
+lease survives backend restart and is excluded from exports and Agent file tools.
+The UI never substitutes a reply, proposal, or a retry for a file write. Engine
+switching starts a fresh conversation; same-Agent model changes retain chat.
+
+The file-backed Web workbench checks the open project's two content revisions in
+one authenticated request every two seconds while visible, and on focus or
+reconnect. Only changed documents and their annotations are read again. Dirty,
+pending-save or composing buffers retain their text in a recovery comparison and
+pause saving. Invalid or unexpectedly missing files preserve the last readable
+buffer. External lock violations retain pre-edit recovery text and report
+unresolved anchors; they never roll the file back. New and reopened writable
+projects receive default `AGENTS.md` guidance only when that path is absent.

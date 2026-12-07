@@ -7,6 +7,7 @@ import {
   readdir,
   rm,
   writeFile,
+  rename,
   access,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -67,6 +68,7 @@ test("MFP-AC01–05: real file core authenticates, saves exact bytes, rejects st
     const p = await (await send("/markdown-projects", { text })).json();
     const dir = join(root, p.projectId);
     assert.deepEqual((await readdir(dir)).sort(), [
+      "AGENTS.md",
       "manuscript.md",
       "project.json",
     ]);
@@ -92,6 +94,20 @@ test("MFP-AC01–05: real file core authenticates, saves exact bytes, rejects st
       text: "",
       revision: null,
     });
+    // DFA-AC01: batched observations retain independent exact-byte revisions.
+    const revisionsPath = `/markdown-projects/${p.projectId}/revisions`;
+    assert.deepEqual(await (await send(revisionsPath)).json(), [
+      { kind: "manuscript", revision: p.revision, error: null },
+      { kind: "outline", revision: null, error: null },
+    ]);
+    const guidance = join(dir, "AGENTS.md");
+    assert.match(await readFile(guidance, "utf8"), /explicit/);
+    await writeFile(guidance, "User-defined project instructions");
+    await send(`/markdown-projects/${p.projectId}`);
+    assert.equal(
+      await readFile(guidance, "utf8"),
+      "User-defined project instructions",
+    );
     const outlineText = "\ufeff# Outline 中文\r\n\r\n* Exact bytes\r\n";
     const outline = await (
       await send(outlinePath, { revision: null, text: outlineText })
@@ -475,7 +491,16 @@ test("MFP-AC01–05: real file core authenticates, saves exact bytes, rejects st
       revision: accepted.revision,
     });
     const external = "externally changed\r\n";
-    await writeFile(join(dir, "manuscript.md"), external);
+    await writeFile(join(dir, "manuscript.md.tmp"), external);
+    await rename(join(dir, "manuscript.md.tmp"), join(dir, "manuscript.md"));
+    const observed = await (await send(revisionsPath)).json();
+    assert.notEqual(observed[0].revision, p.revision);
+    assert.equal(observed[0].error, null);
+    await writeFile(join(dir, "outline.md"), Buffer.from([255]));
+    const broken = await (await send(revisionsPath)).json();
+    assert.equal(broken[0].revision, observed[0].revision);
+    assert.equal(broken[1].error, "MARKDOWN_TEXT_INVALID");
+
     const stale = await send(`/markdown-projects/${p.projectId}`, {
       text: "local retained",
       revision: p.revision,

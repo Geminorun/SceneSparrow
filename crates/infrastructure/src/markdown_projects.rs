@@ -50,6 +50,19 @@ fn outline_base<'de, D: serde::Deserializer<'de>>(
 ) -> std::result::Result<Option<Option<String>>, D::Error> {
     Option::<String>::deserialize(deserializer).map(Some)
 }
+pub(super) const WORKSPACE_LEASE: &str = ".workspace-writer.json";
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WorkspaceLease {
+    pub owner: String,
+    pub deadline_ms: u64,
+}
+pub(super) fn workspace_now() -> Result<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|time| time.as_millis() as u64)
+        .map_err(|_| "MARKDOWN_STORAGE_UNAVAILABLE")
+}
 pub struct MarkdownProjects {
     root: PathBuf,
     pub(super) research_search: Option<String>,
@@ -116,6 +129,34 @@ impl MarkdownProjects {
             fail_before_commit: std::sync::atomic::AtomicBool::new(false),
         })
     }
+    pub(super) fn workspace_lease(&self, id: &str) -> Result<Option<WorkspaceLease>> {
+        let directory = self.validated_directory(id)?.join("conversations");
+        if !io(directory.try_exists())? {
+            return Ok(None);
+        }
+        regular(&directory, true)?;
+        let path = directory.join(WORKSPACE_LEASE);
+        if !io(path.try_exists())? {
+            return Ok(None);
+        }
+        serde_json::from_slice(&read(&path, 1024)?)
+            .map(Some)
+            .map_err(|_| "MARKDOWN_STORAGE_UNAVAILABLE")
+    }
+    // All callers hold the writer guard; the private lease survives backend restart.
+    pub(super) fn ensure_no_managed_writer(&self, id: &str) -> Result<()> {
+        if let Some(lease) = self.workspace_lease(id)? {
+            if lease.deadline_ms > workspace_now()? {
+                return Err("AGENT_WORKSPACE_WRITE_ACTIVE");
+            }
+            io(fs::remove_file(
+                self.validated_directory(id)?
+                    .join("conversations")
+                    .join(WORKSPACE_LEASE),
+            ))?;
+        }
+        Ok(())
+    }
     fn directory(&self, id: &str) -> Result<PathBuf> {
         if Uuid::parse_str(id).ok().map(|v| v.to_string()).as_deref() != Some(id) {
             return Err("MARKDOWN_PROJECT_INVALID");
@@ -149,7 +190,10 @@ impl MarkdownProjects {
             .writer
             .lock()
             .map_err(|_| "MARKDOWN_STORAGE_UNAVAILABLE")?;
-        self.read_inner(id)
+        let project = self.read_inner(id)?;
+        // Read-only projects remain readable when guidance cannot be provisioned.
+        let _ = self.ensure_agent_guidance(id);
+        Ok(project)
     }
     pub fn create(&self, text: String) -> Result<MarkdownProject> {
         validate(&text)?;
@@ -172,6 +216,7 @@ impl MarkdownProjects {
             dir.join("project.json"),
             serde_json::to_vec(&manifest).map_err(|_| "MARKDOWN_PROJECT_INVALID")?,
         ))?;
+        self.ensure_agent_guidance(&id)?;
         self.read_inner(&id)
     }
 
@@ -387,6 +432,42 @@ impl MarkdownProjects {
         })
     }
 
+    fn ensure_agent_guidance(&self, id: &str) -> Result<()> {
+        let path = self.validated_directory(id)?.join("AGENTS.md");
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(mut file) => io(file.write_all(include_bytes!("project-agents.md"))),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(_) => Err("MARKDOWN_STORAGE_UNAVAILABLE"),
+        }
+    }
+    pub fn document_revisions(
+        &self,
+        id: &str,
+    ) -> Result<Vec<scenesparrow_domain::contracts::MarkdownDocumentRevision>> {
+        let _guard = self
+            .writer
+            .lock()
+            .map_err(|_| "MARKDOWN_STORAGE_UNAVAILABLE")?;
+        self.validated_directory(id)?;
+        Ok([
+            MarkdownDocumentKind::Manuscript,
+            MarkdownDocumentKind::Outline,
+        ]
+        .into_iter()
+        .map(|kind| {
+            let result = self.read_document_inner(id, kind.clone());
+            scenesparrow_domain::contracts::MarkdownDocumentRevision {
+                kind,
+                revision: result.as_ref().ok().and_then(|doc| doc.revision.clone()),
+                error: result.err().map(str::to_owned),
+            }
+        })
+        .collect())
+    }
     pub fn read_document(&self, id: &str, kind: MarkdownDocumentKind) -> Result<MarkdownDocument> {
         let _guard = self
             .writer
@@ -515,6 +596,7 @@ impl MarkdownProjects {
         text: String,
         outline_revision: Option<&str>,
     ) -> Result<MarkdownDocument> {
+        self.ensure_no_managed_writer(id)?;
         let limit = match kind {
             MarkdownDocumentKind::Manuscript => MAX_TEXT_BYTES,
             MarkdownDocumentKind::Outline => MAX_OUTLINE_BYTES,
@@ -580,7 +662,12 @@ mod tests {
             fs::read(dir.join("manuscript.md")).unwrap(),
             text.as_bytes()
         );
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        let mut files = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        files.sort();
+        assert_eq!(files, ["AGENTS.md", "manuscript.md", "project.json"]);
         assert_eq!(store.read(&p.project_id).unwrap(), p);
         assert!(store.read("../elsewhere").is_err());
         assert!(store.read(&p.project_id.to_uppercase()).is_err());
@@ -612,7 +699,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(store.read(&p.project_id).unwrap(), saved);
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
         fs::write(dir.join("project.json"), br#"{"format":"scenesparrow","formatVersion":2,"projectId":"x","manuscript":"../other"}"#).unwrap();
         assert!(store.read(&p.project_id).is_err());
         assert_eq!(fs::read(dir.join("manuscript.md")).unwrap(), b"new");

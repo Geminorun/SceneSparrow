@@ -151,12 +151,20 @@ impl MarkdownProjects {
         name: &str,
         value: &impl serde::Serialize,
     ) -> Result<()> {
-        use crate::markdown_projects::{io, regular};
-        use std::io::Write;
         let _guard = self
             .writer
             .lock()
             .map_err(|_| "MARKDOWN_STORAGE_UNAVAILABLE")?;
+        self.write_conversation_file_inner(project, name, value)
+    }
+    fn write_conversation_file_inner(
+        &self,
+        project: &str,
+        name: &str,
+        value: &impl serde::Serialize,
+    ) -> Result<()> {
+        use crate::markdown_projects::{io, regular};
+        use std::io::Write;
         let directory = self.validated_directory(project)?.join("conversations");
         if !directory
             .try_exists()
@@ -396,6 +404,56 @@ impl MarkdownProjects {
     }
 }
 impl AgentDocuments for MarkdownProjects {
+    fn workspace_start(
+        &self,
+        project: &str,
+        turn: &str,
+        context: &AgentWorkspace,
+        write: bool,
+    ) -> Result<()> {
+        let _guard = self
+            .writer
+            .lock()
+            .map_err(|_| "MARKDOWN_STORAGE_UNAVAILABLE")?;
+        self.ensure_no_managed_writer(project)?;
+        let manuscript = self.read_document_inner(project, MarkdownDocumentKind::Manuscript)?;
+        let outline = self.read_document_inner(project, MarkdownDocumentKind::Outline)?;
+        if manuscript.revision.as_deref() != Some(&context.manuscript_revision)
+            || outline.revision != context.outline_revision
+        {
+            return Err("MARKDOWN_CONFLICT");
+        }
+        if write {
+            use crate::markdown_projects::{WORKSPACE_LEASE, WorkspaceLease, workspace_now};
+            // The runner has a 125-second absolute lifetime; uncertainty retains this quarantine.
+            self.write_conversation_file_inner(
+                project,
+                WORKSPACE_LEASE,
+                &WorkspaceLease {
+                    owner: turn.into(),
+                    deadline_ms: workspace_now()? + 150_000,
+                },
+            )?;
+        }
+        Ok(())
+    }
+    fn workspace_end(&self, project: &str, turn: &str, confirmed_stop: bool) {
+        if !confirmed_stop {
+            return;
+        }
+        if let Ok(_guard) = self.writer.lock()
+            && let Ok(Some(lease)) = self.workspace_lease(project)
+            && lease.owner == turn
+            && let Ok(directory) = self.validated_directory(project)
+        {
+            let _ = std::fs::remove_file(
+                directory
+                    .join("conversations")
+                    .join(crate::markdown_projects::WORKSPACE_LEASE),
+            );
+        }
+    }
+
     fn research(
         &self,
         project: &str,
@@ -2575,5 +2633,66 @@ mod batch_tests {
                 .iter()
                 .all(|c| c.status == MarkdownCommentStatus::Open)
         );
+    }
+}
+
+#[cfg(test)]
+mod workspace_lease_tests {
+    use super::*;
+    #[test]
+    fn dfa_lease_is_project_scoped_survives_reopen_and_releases_only_its_owner() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = MarkdownProjects::open(directory.path()).unwrap();
+        let project = store.create("Original".into()).unwrap();
+        let other = store.create("Other project".into()).unwrap();
+        let baseline = AgentWorkspace {
+            manuscript_revision: project.revision.clone(),
+            outline_revision: None,
+            confirmation_turn_id: Some("plan".into()),
+        };
+        store
+            .workspace_start(&project.project_id, "writer", &baseline, true)
+            .unwrap();
+        store.workspace_end(&project.project_id, "different-writer", true);
+        assert_eq!(
+            store
+                .save(&project.project_id, &project.revision, "Blocked".into())
+                .unwrap_err(),
+            "AGENT_WORKSPACE_WRITE_ACTIVE"
+        );
+        store
+            .save(&other.project_id, &other.revision, "Independent".into())
+            .unwrap();
+        drop(store);
+        let reopened = MarkdownProjects::open(directory.path()).unwrap();
+        assert_eq!(
+            reopened
+                .save(
+                    &project.project_id,
+                    &project.revision,
+                    "Blocked after restart".into()
+                )
+                .unwrap_err(),
+            "AGENT_WORKSPACE_WRITE_ACTIVE"
+        );
+        reopened.workspace_end(&project.project_id, "writer", false);
+        assert_eq!(
+            reopened
+                .save(
+                    &project.project_id,
+                    &project.revision,
+                    "Still blocked".into()
+                )
+                .unwrap_err(),
+            "AGENT_WORKSPACE_WRITE_ACTIVE"
+        );
+        reopened.workspace_end(&project.project_id, "writer", true);
+        reopened
+            .save(
+                &project.project_id,
+                &project.revision,
+                "Saved after stop".into(),
+            )
+            .unwrap();
     }
 }

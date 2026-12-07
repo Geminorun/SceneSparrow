@@ -1,7 +1,6 @@
 import { useCommandMenu } from "../ui/use-command-menu";
 import { useDialogBackdrop } from "../ui/use-dialog-backdrop";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { createPortal } from "react-dom";
 import type {
   AgentApplyResult,
   AgentAttachment,
@@ -12,8 +11,8 @@ import type {
   AgentSession,
   AgentSelection,
   AgentTurnStatus,
-  MarkdownComment,
   AgentTurn,
+  AgentWorkspace,
 } from "@scenesparrow/contracts";
 import type { ExternalWritingClient } from "@scenesparrow/platform-client";
 import { ApiError, validateExternalLink } from "@scenesparrow/platform-client";
@@ -25,32 +24,18 @@ import {
 } from "../feedback/NotificationPresenter";
 import { errorMessage } from "../feedback/notifications";
 import type { CompositionActions } from "../project-session/composition-actions";
-import { reviewLines } from "./review-diff";
-import { trapDialogFocus } from "../ui/dialog-focus";
-import { agentAttachment, proposalText, type AgentCapture } from "./context";
 import { MarkdownPreview } from "../markdown/MarkdownPreview";
 import { WorkspaceIcon } from "../ui/WorkspaceIcon";
 import { AgentModelPicker } from "./AgentModelPicker";
 import { AgentSessionDetails } from "./AgentSessionDetails";
 import { conversationDefaults, type AgentCatalog } from "./catalog";
 
-function requestsDraft(text: string) {
-  return (
-    /^(?:嗯[，,\s]*)?(?:那么|那就)?[，,\s]*(?:请|帮我|请帮我)?(?:根据|按照|基于)大纲(?:生成|写出|写)(?:文稿|初稿|稿件)(?:吧)?[。！!]?$/u.test(
-      text.trim(),
-    ) ||
-    /^(?:please\s+)?(?:(?:write|generate|draft)\s+(?:(?:a|the)\s+)?(?:manuscript|draft)\s+(?:from|based on|using)|write from)\s+(?:the\s+)?outline[.!]?$/i.test(
-      text.trim(),
-    )
-  );
-}
-
 type Turn = {
+  workspace?: AgentWorkspace | undefined;
   instruction: string;
   createdAt: number;
   id?: string;
   sessionId?: string;
-  capture?: AgentCapture;
   attachment?: AgentAttachment;
   context?: AgentContext;
   reply: string;
@@ -71,17 +56,10 @@ export function AgentConversation({
   documentLabel,
   pendingComments,
   pendingQuestions = 0,
-  captureQuestions,
-  settleQuestion,
-  refreshQuestions,
   composition,
-  prepareIntent,
-  validate,
-  apply,
-  restoreCapture,
+  prepareWorkspace,
+  writerActive,
   jump,
-  generate,
-  openGeneration,
   generationSaved,
   draftAction,
   generationBusy,
@@ -94,33 +72,13 @@ export function AgentConversation({
   documentLabel: string;
   pendingComments: number;
   pendingQuestions?: number;
-  refreshQuestions?: (
-    capture: AgentCapture,
-    questions: MarkdownComment[],
-  ) => Promise<MarkdownComment[]>;
-  captureQuestions?: (capture?: AgentCapture) => MarkdownComment[];
-  settleQuestion?: (
-    capture: AgentCapture,
-    question: MarkdownComment,
-  ) => Promise<void>;
   composition: CompositionActions;
-  prepareIntent: () => () => Promise<AgentCapture>;
-  validate: (capture: AgentCapture) => void;
-  apply: (
-    capture: AgentCapture,
-    proposal: AgentProposal,
-    sessionId: string,
-    turnId: string,
-    scopeId?: string,
-  ) => Promise<AgentApplyResult>;
-  restoreCapture: (context: AgentContext) => AgentCapture;
+  prepareWorkspace: () => Promise<{
+    context: AgentWorkspace;
+    validate: () => void;
+  }>;
+  writerActive: (active: boolean) => void;
   jump?: (context: AgentContext, selection: AgentSelection) => void;
-  generate: (
-    kind: "outline" | "draft",
-    brief: string,
-    conversation: () => Promise<string>,
-  ) => Promise<boolean>;
-  openGeneration: (generation: AgentGeneration) => Promise<void>;
   generationSaved: (generation: AgentGeneration) => boolean;
   draftAction?: { current: (() => void) | null };
   generationBusy?: (busy: boolean) => void;
@@ -147,6 +105,7 @@ export function AgentConversation({
       : undefined);
   const [turns, setTurns] = useState<Turn[]>([]),
     [generations, setGenerations] = useState<AgentGeneration[]>([]);
+  const [legacy, setLegacy] = useState(false);
   const [text, setText] = useState(""),
     [busy, setBusy] = useState(false);
   const [detailsSession, setDetailsSession] = useState<string | null>(null);
@@ -160,24 +119,6 @@ export function AgentConversation({
   const [title, setTitle] = useState(""),
     [more, setMore] = useState(false),
     [following, setFollowing] = useState(true);
-  const [reviewTurn, setReviewTurn] = useState<Turn | null>(null);
-  const [changeIndex, setChangeIndex] = useState(0);
-  const reviewDialog = useRef<HTMLDialogElement>(null);
-  const reviewTrigger = useRef<HTMLButtonElement | null>(null);
-  function dismissReview() {
-    reviewDialog.current?.close();
-    setReviewTurn(null);
-    if (reviewTrigger.current?.isConnected) reviewTrigger.current.focus();
-  }
-  useEffect(() => {
-    const dialog = reviewDialog.current;
-    if (reviewTurn && active) dialog?.showModal();
-    else if (dialog?.open) dialog.close();
-    return () => {
-      if (dialog?.open) dialog.close();
-    };
-  }, [reviewTurn, active]);
-  const reviewBackdrop = useDialogBackdrop(dismissReview);
   const textRef = useRef(text);
   textRef.current = text;
   const draftEpoch = useRef(0),
@@ -210,6 +151,9 @@ export function AgentConversation({
     focusHistory.current = false;
     void refreshHistory().catch(notice.report);
   }, [historyOpen]);
+  useEffect(() => {
+    generationBusy?.(busy);
+  }, [busy]);
   const notice = useNoticeOwner(),
     openSettings = useOpenSettings();
   const redraw = () => {
@@ -221,7 +165,6 @@ export function AgentConversation({
     return data;
   };
   function detach() {
-    setReviewTurn(null);
     setDetailsSession(null);
     generation.current++;
     if (sendIntent.current) composition.cancel(sendIntent.current.key);
@@ -331,8 +274,8 @@ export function AgentConversation({
     }
     return settled ?? (terminal && !turn.context?.research ? null : undefined);
   }
-  async function load(id: string, preserveChoice = false) {
-    if (!client) return;
+  async function load(id: string, preserveChoice = false, automatic = false) {
+    if (!client || running.current) return;
     detach();
     setPendingGeneration(null);
     const identity = generation.current;
@@ -347,6 +290,14 @@ export function AgentConversation({
       if (owner.projectId !== projectId)
         throw new ApiError("AGENT_CONTEXT_INVALID");
       if (!mounted.current || generation.current !== identity) return;
+      const historical =
+        owner.turns.some((turn) => !turn.workspace) ||
+        owner.generations.length > 0;
+      if (automatic && historical) {
+        setBusy(false);
+        return;
+      }
+      setLegacy(historical);
       session.current = owner;
       setTitle(owner.title);
       if (!preserveChoice && choiceEpoch.current === selectedEpoch) {
@@ -359,6 +310,7 @@ export function AgentConversation({
         });
       }
       const loaded: Turn[] = owner.turns.map((turn) => ({
+        workspace: turn.workspace,
         instruction: turn.instruction,
         createdAt: turn.createdAt,
         id: turn.id,
@@ -400,7 +352,7 @@ export function AgentConversation({
           !session.current &&
           data?.currentId
         )
-          void load(data.currentId);
+          void load(data.currentId, false, true);
       })
       .catch(notice.report);
     return () => {
@@ -412,20 +364,31 @@ export function AgentConversation({
     if (active && follow.current && transcript.current)
       transcript.current.scrollTop = transcript.current.scrollHeight;
   }, [turns, generations, active]);
-  async function fresh() {
+  async function fresh(preserveChoice = false) {
+    if (running.current) return;
     detach();
+    const identity = generation.current;
+    running.current = true;
+    setBusy(true);
+    setLegacy(false);
     session.current = null;
-    setBusy(false);
     setTurns([]);
     setGenerations([]);
     setPendingGeneration(null);
     setTitle("");
-    setChoice(null);
+    if (!preserveChoice) setChoice(null);
     setHistoryOpen(false);
-    await client?.conversationAction?.(projectId, "new", {
-      action: "new",
-      value: "",
-    });
+    try {
+      await client?.conversationAction?.(projectId, "new", {
+        action: "new",
+        value: "",
+      });
+    } finally {
+      if (mounted.current && generation.current === identity) {
+        running.current = false;
+        setBusy(false);
+      }
+    }
   }
   async function owner(identity: number, generationOnly = false) {
     if (!client || (!generationOnly && (!engine || !model)))
@@ -447,26 +410,24 @@ export function AgentConversation({
       throw new ApiError("AGENT_CONTEXT_STALE");
     }
     session.current = created;
+    setChoice({ engineId: created.engineId, modelId: created.modelId });
     return created;
   }
-  async function send(retry?: Turn) {
+  async function send(retry?: Turn, supplied?: string) {
     if (
       running.current ||
+      legacy ||
       !client ||
-      ((!engine?.available || !model) &&
-        !composition.composing &&
-        !requestsDraft(retry?.instruction ?? textRef.current)) ||
       (!composition.composing &&
-        !(retry?.instruction ?? textRef.current).trim() &&
-        !pendingQuestions &&
-        !pendingComments)
+        (!engine?.available ||
+          !model ||
+          !(retry?.instruction ?? supplied ?? textRef.current).trim()))
     )
       return;
     running.current = true;
     setBusy(true);
-    const identity = generation.current,
-      prepareContext = prepareIntent(),
-      questionSnapshot = retry ? [] : (captureQuestions?.() ?? []);
+    generationBusy?.(true);
+    const identity = generation.current;
     const intent = {
       key: `agent:send:${crypto.randomUUID()}`,
       dispatched: false,
@@ -478,244 +439,93 @@ export function AgentConversation({
       generation.current === identity &&
       sendIntent.current === intent;
     let turn: Turn | undefined;
+    let writing = false;
     try {
       await composition.run(
         intent.key,
         async () => {
-          if (!valid()) return;
-          const input = retry?.instruction ?? textRef.current;
-          if (!retry && requestsDraft(input)) {
-            await runGeneration("draft", undefined, true);
-            return;
-          }
-          if (!engine?.available || !model) return;
+          if (!valid() || !engine?.available || !model) return;
+          const input = retry?.instruction ?? supplied ?? textRef.current;
+          if (!input.trim()) return;
           const epoch = draftEpoch.current;
-          let preflight: Turn | undefined;
-          if (retry || !questionSnapshot.length) {
-            turn = preflight = {
-              instruction: input || t.agentReviseNotes,
-              createdAt: Date.now(),
-              reply: "",
-              progress: "",
-              status: "running",
-            };
-            const pending = turn;
-            setTurns((items) => [...items, pending]);
-            currentTurn.current = pending;
-          }
-          const capture =
-            retry?.capture ??
-            (retry?.context
-              ? restoreCapture(retry.context)
-              : await prepareContext());
+          const prepared = await prepareWorkspace();
+          const workspace = prepared.context;
           if (!valid()) return;
-          const baseAttachment = await agentAttachment(capture);
-          if (
-            retry?.attachment &&
-            retry.attachment.sourceDigest !== baseAttachment.sourceDigest
-          )
-            throw new ApiError("AGENT_CONTEXT_STALE");
-          const questions =
-            questionSnapshot.length && refreshQuestions
-              ? await refreshQuestions(capture, questionSnapshot)
-              : questionSnapshot;
-          if (!valid()) return;
-          // Find persisted receipts before retrying an open question: a lost
-          // answer/annotation acknowledgement must never create another paid turn.
-          const previous: AgentTurn[] = [];
-          if (questions.length) {
-            const history = await client.history?.(projectId);
-            if (!history) throw new ApiError("AGENT_STREAM_INTERRUPTED");
-            for (const item of history.conversations) {
-              if (
-                !item.questionIds?.some((id) =>
-                  questions.some((q) => q.id === id),
-                )
-              )
-                continue;
-              const saved = await client.read(projectId, item.id);
-              if (!valid()) return;
-              previous.push(...saved.turns);
-            }
-          }
-          const tasks: {
-            instruction: string;
-            attachment: AgentAttachment;
-            question?: MarkdownComment;
-          }[] = [];
-          for (const question of questions) {
-            const {
-              resolvedStart: start,
-              resolvedEnd: end,
-              quote,
-            } = question.anchor;
-            if (start === null || end === null) continue;
-            const delivered = previous.find(
-              (t) =>
-                t.attachment?.questionId === question.id &&
-                t.instruction === question.text &&
-                t.attachment.selection?.quote === quote &&
-                t.status === "completed",
+          const previous = turns[turns.length - 1];
+          const confirms =
+            /^(?:按这个改|就按这个改|确认修改|我确认此计划|I confirm the plan)[。.!！]*$/u.test(
+              input.trim(),
             );
-            if (delivered) {
-              if (
-                delivered.attachment.sourceDigest !==
-                  baseAttachment.sourceDigest ||
-                delivered.attachment.revision !== capture.revision ||
-                delivered.attachment.selection?.range.start !== start ||
-                delivered.attachment.selection?.range.end !== end
-              ) {
-                notice.report("AGENT_CONTEXT_STALE");
-                continue;
-              }
-              try {
-                await settleQuestion?.(capture, question);
-              } catch (failure) {
-                notice.report(failure);
-              }
-              if (!valid()) return;
-              continue;
-            }
+          if (confirms) {
             if (
-              previous.some(
-                (t) =>
-                  t.attachment?.questionId === question.id &&
-                  t.status === "running",
-              )
+              retry ||
+              !previous?.id ||
+              previous.status !== "completed" ||
+              !previous.workspace ||
+              previous.workspace.confirmationTurnId ||
+              previous.workspace.manuscriptRevision !==
+                workspace.manuscriptRevision ||
+              previous.workspace.outlineRevision !== workspace.outlineRevision
             )
-              throw new ApiError("AGENT_STREAM_INTERRUPTED");
-            tasks.push({
-              instruction: question.text,
-              question,
-              attachment: {
-                ...baseAttachment,
-                questionId: question.id,
-                research: true,
-                buffer: null,
-                selection: { range: { start, end }, quote },
-              },
+              throw new ApiError("AGENT_CONFIRMATION_INVALID");
+            workspace.confirmationTurnId = previous.id;
+          }
+          turn = {
+            instruction: input,
+            createdAt: Date.now(),
+            workspace,
+            reply: "",
+            progress: "",
+            status: "running",
+          };
+          const current = turn;
+          setTurns((items) => [...items, current]);
+          currentTurn.current = current;
+          const conversation = await owner(identity);
+          if (!valid()) return;
+          prepared.validate();
+          current.sessionId = conversation.id;
+          const requestId = crypto.randomUUID();
+          writing = !!workspace.confirmationTurnId;
+          if (writing) writerActive(true);
+          intent.dispatched = true;
+          let accepted: AgentTurn;
+          try {
+            accepted = await client.send(projectId, conversation.id, {
+              requestId,
+              instruction: input,
+              workspace,
+              engineId: engine.id,
+              modelId: model.id,
             });
+          } catch (failure) {
+            const saved = await client.read(projectId, conversation.id);
+            const recovered = saved.turns.find(
+              (item) => item.requestId === requestId,
+            );
+            if (!recovered) throw failure;
+            accepted = recovered;
           }
-          if (retry || pendingComments || input.trim()) {
-            const attachment = retry?.attachment ?? baseAttachment;
-            if (capture.selection && !retry?.attachment)
-              attachment.research = true;
-            const instruction = input.trim()
-              ? input
-              : pendingComments
-                ? t.agentReviseNotes
-                : "";
-            if (instruction) {
-              if (pendingComments && !retry)
-                tasks.unshift({ instruction, attachment });
-              else tasks.push({ instruction, attachment });
-            }
+          if (!valid()) return;
+          Object.assign(current, {
+            id: accepted.id,
+            createdAt: accepted.createdAt,
+            workspace: accepted.workspace,
+            status: accepted.status,
+            reply: accepted.reply,
+            error: accepted.errorCode ?? undefined,
+          });
+          setTitle(conversation.title || input.slice(0, 60));
+          if (
+            !retry &&
+            supplied === undefined &&
+            draftEpoch.current === epoch
+          ) {
+            textRef.current = "";
+            setText("");
           }
-          for (const task of tasks) {
-            if (!valid()) return;
-            validate(capture);
-            const pending = preflight;
-            preflight = undefined;
-            turn = pending ?? {
-              instruction: task.instruction,
-              createdAt: Date.now(),
-              reply: "",
-              progress: "",
-              status: "running",
-              capture,
-              attachment: task.attachment,
-            };
-            const current = turn;
-            Object.assign(current, { capture, attachment: task.attachment });
-            if (!pending) setTurns((items) => [...items, current]);
-            currentTurn.current = current;
-            const conversation = await owner(identity);
-            if (!valid()) return;
-            validate(capture);
-            current.sessionId = conversation.id;
-            const requestId = crypto.randomUUID();
-            intent.dispatched = true;
-            let accepted: AgentTurn;
-            try {
-              accepted = await client.send(projectId, conversation.id, {
-                requestId,
-                instruction: task.instruction,
-                attachment: task.attachment,
-                engineId: engine.id,
-                modelId: model.id,
-                ...(client.requestDetails &&
-                applicationPreferences.getSnapshot().agentRequestCapture
-                  ? { captureRequest: true }
-                  : {}),
-              });
-            } catch (failure) {
-              const saved = await client.read(projectId, conversation.id);
-              const recovered = saved.turns.find(
-                (t) => t.requestId === requestId,
-              );
-              if (!recovered) throw failure;
-              accepted = recovered;
-            }
-            if (!valid()) return;
-            Object.assign(current, {
-              id: accepted.id,
-              createdAt: accepted.createdAt,
-              context: accepted.context,
-              attachment: accepted.attachment,
-              status: accepted.status,
-              reply: accepted.reply,
-              proposal: accepted.proposal ?? undefined,
-            });
-            setTitle(conversation.title || task.instruction.slice(0, 60));
-            if (
-              !task.question &&
-              draftEpoch.current === epoch &&
-              retry === undefined
-            ) {
-              textRef.current = "";
-              setText("");
-            }
-            const settled =
-              current.status === "running"
-                ? await watch(conversation, current, identity, true)
-                : accepted;
-            if (!valid()) return;
-            // Research readback is durable before closing its unchanged question.
-            if (settled === undefined || settled?.status === "running")
-              throw new ApiError("AGENT_STREAM_INTERRUPTED");
-            if (settled) {
-              Object.assign(current, {
-                status: settled.status,
-                reply: settled.reply,
-                context: settled.context,
-                error: settled.errorCode ?? undefined,
-              });
-              redraw();
-            }
-            const question =
-              task.question ??
-              (retry?.attachment?.questionId
-                ? captureQuestions?.(capture).find(
-                    (q) =>
-                      q.id === retry.attachment!.questionId &&
-                      q.text === task.instruction &&
-                      q.anchor.quote === task.attachment.selection?.quote &&
-                      q.anchor.resolvedStart ===
-                        task.attachment.selection?.range.start &&
-                      q.anchor.resolvedEnd ===
-                        task.attachment.selection?.range.end,
-                  )
-                : undefined);
-            if (question && settled?.status === "completed") {
-              try {
-                await settleQuestion?.(capture, question);
-              } catch (failure) {
-                notice.report(failure);
-              }
-            }
-            if (!valid()) return;
-            if (current.status === "cancelled") return;
-          }
+          if (current.status === "running")
+            await watch(conversation, current, identity, true);
         },
         valid,
       );
@@ -724,12 +534,12 @@ export function AgentConversation({
         if (turn) {
           if (turn.status === "running") turn.status = "failed";
           turn.error = failure;
-          delete turn.proposal;
           redraw();
         }
         notice.report(failure);
       }
     } finally {
+      if (writing) writerActive(false);
       if (valid()) {
         running.current = false;
         setBusy(false);
@@ -755,6 +565,7 @@ export function AgentConversation({
         turn.proposal = settled.proposal ?? undefined;
         turn.outcome = settled.outcome ?? undefined;
         redraw();
+        if (settled.status === "running") return;
       } catch (failure) {
         if (mounted.current && generation.current === identity)
           notice.report(failure);
@@ -793,193 +604,13 @@ export function AgentConversation({
   async function runGeneration(
     kind: "outline" | "draft",
     suppliedBrief?: string,
-    reserved = false,
   ) {
-    if (running.current && !reserved) return;
-    const identity = generation.current;
-    running.current = true;
-    setBusy(true);
     setMore(false);
-    generationBusy?.(true);
-    currentTurn.current = null;
-    setPendingGeneration({
-      id: `pending-${crypto.randomUUID()}`,
-      kind,
-      instruction: suppliedBrief ?? textRef.current,
-      status: "running",
-      text: "",
-      errorCode: null,
-      revision: "",
-      outlineRevision: null,
-      createdAt: Date.now(),
-    });
-    try {
-      await composition.run(
-        `agent:generation:${crypto.randomUUID()}`,
-        async () => {
-          if (!mounted.current || generation.current !== identity) return;
-          const brief = suppliedBrief ?? textRef.current,
-            epoch = draftEpoch.current;
-          setPendingGeneration(
-            (current) => current && { ...current, instruction: brief },
-          );
-          const completed = await generate(kind, brief, async () => {
-            if (!mounted.current || generation.current !== identity)
-              throw new ApiError("AGENT_CONTEXT_STALE");
-            return (await owner(identity, true)).id;
-          });
-          if (!completed) return;
-          const conversation = session.current;
-          if (!conversation) throw new ApiError("AGENT_CONTEXT_STALE");
-          if (mounted.current && generation.current === identity) {
-            if (suppliedBrief === undefined && epoch === draftEpoch.current) {
-              setText("");
-              textRef.current = "";
-            }
-            await load(conversation.id, true);
-          }
-        },
-      );
-    } catch (failure) {
-      if (mounted.current && generation.current === identity) {
-        notice.report(failure);
-        if (session.current) await load(session.current.id, true);
-      }
-    } finally {
-      if (mounted.current && generation.current === identity) {
-        running.current = false;
-        setBusy(false);
-      }
-      if (mounted.current && generation.current === identity)
-        setPendingGeneration(null);
-      if (mounted.current) generationBusy?.(false);
-      void refreshHistory().catch(notice.report);
-    }
-  }
-  function applyTurn(turn: Turn, scopeId?: string) {
-    if (turn.applying || !turn.sessionId || !turn.id) return;
-    turn.applying = true;
-    redraw();
-    void Promise.resolve()
-      .then(() => {
-        const capture = turn.proposal!.batch
-          ? restoreCapture(turn.proposal!.context)
-          : (turn.capture ?? restoreCapture(turn.proposal!.context));
-        if (!turn.proposal!.batch) proposalText(capture, turn.proposal!);
-        return apply(
-          capture,
-          turn.proposal!,
-          turn.sessionId!,
-          turn.id!,
-          scopeId,
-        );
-      })
-      .then((result) => {
-        turn.applyResult = result;
-        delete turn.capture;
-        delete turn.error;
-        if (result.complete !== false) {
-          turn.outcome = "applied";
-          dismissReview();
-        } else setChangeIndex(0);
-      })
-      .catch((failure) => {
-        turn.error = failure;
-        notice.report(failure);
-      })
-      .finally(() => {
-        turn.applying = false;
-        redraw();
-      });
-  }
-  function proposalControls(
-    turn: Turn,
-    scopeId?: string,
-    selected?: AgentSelection | null,
-  ) {
-    return turn.outcome ? (
-      <p role="status">
-        {turn.outcome === "applied" ? t.agentApplied : t.agentDiscarded}
-      </p>
-    ) : (
-      <div className="agent-toolbar">
-        <button
-          className="quiet-button"
-          disabled={turn.applying}
-          onClick={() =>
-            void client
-              ?.conversationAction?.(projectId, turn.sessionId!, {
-                action: "discard",
-                value: turn.id!,
-              })
-              .then(() => {
-                turn.outcome = "discarded";
-                dismissReview();
-                redraw();
-              })
-              .catch(notice.report)
-          }
-        >
-          {t.agentDiscard}
-        </button>
-        {jump && selected && (
-          <button
-            className="quiet-button"
-            onClick={() => {
-              try {
-                // Leave the native top layer before focusing the original editor.
-                reviewDialog.current?.close();
-                setReviewTurn(null);
-                const appliedIds = turn.applyResult?.appliedScopeIds ?? [];
-                let delta = 0;
-                for (const done of turn.proposal!.batch?.changes ?? []) {
-                  if (!appliedIds.includes(done.scopeId)) continue;
-                  const original = turn.proposal!.context.batch?.scopes.find(
-                    (item) => item.id === done.scopeId,
-                  )?.selection;
-                  if (original && original.range.end <= selected.range.start)
-                    delta +=
-                      new TextEncoder().encode(done.text).length -
-                      new TextEncoder().encode(original.quote).length;
-                }
-                jump(
-                  {
-                    ...turn.proposal!.context,
-                    revision:
-                      turn.applyResult?.revision ??
-                      turn.proposal!.context.revision,
-                  },
-                  {
-                    ...selected,
-                    range: {
-                      start: selected.range.start + delta,
-                      end: selected.range.end + delta,
-                    },
-                  },
-                );
-              } catch (failure) {
-                notice.report(failure);
-              }
-            }}
-          >
-            {t.agentJumpOriginal}
-          </button>
-        )}
-        <div className="agent-review-main-actions">
-          {turn.proposal?.batch && (
-            <button disabled={turn.applying} onClick={() => applyTurn(turn)}>
-              {t.agentApplyRemaining}
-            </button>
-          )}
-          <button
-            className="primary-button"
-            disabled={turn.applying}
-            onClick={() => applyTurn(turn, scopeId)}
-          >
-            {t.agentApplyChange}
-          </button>
-        </div>
-      </div>
+    const instruction =
+      kind === "outline" ? t.agentOutlinePlan : t.agentDraftPlan;
+    await send(
+      undefined,
+      `${instruction}${(suppliedBrief ?? textRef.current).trim() ? `\n\n${suppliedBrief ?? textRef.current}` : ""}`,
     );
   }
   const timeline = [
@@ -992,16 +623,6 @@ export function AgentConversation({
       }),
     ),
   ].sort((a, b) => a.createdAt - b.createdAt);
-  const reviewChanges = reviewTurn?.proposal?.batch?.changes.filter(
-    (c) => !reviewTurn.applyResult?.appliedScopeIds?.includes(c.scopeId),
-  );
-  const reviewCount = reviewChanges?.length ?? 1;
-  const reviewChange = reviewChanges?.[Math.min(changeIndex, reviewCount - 1)];
-  const reviewScope = reviewTurn?.proposal?.context.batch?.scopes.find(
-    (scope) => scope.id === reviewChange?.scopeId,
-  );
-  const reviewSelection =
-    reviewScope?.selection ?? reviewTurn?.proposal?.context.selection;
   return (
     <div className="agent-conversation">
       {detailsSession && client?.requestDetails && (
@@ -1029,6 +650,7 @@ export function AgentConversation({
         >
           <button
             ref={historyTrigger}
+            disabled={busy}
             className="quiet-button"
             aria-expanded={historyOpen}
             onClick={() => {
@@ -1060,19 +682,6 @@ export function AgentConversation({
                   >
                     {t.agentSessionDetails}
                   </button>
-                  <label className="agent-capture-setting">
-                    <input
-                      type="checkbox"
-                      checked={preferences.agentRequestCapture === true}
-                      onChange={(event) =>
-                        applicationPreferences.update({
-                          agentRequestCapture: event.target.checked,
-                        })
-                      }
-                    />
-                    {t.agentCaptureRequests}
-                  </label>
-                  <p className="muted">{t.agentCaptureExplanation}</p>
                 </>
               )}
               <input
@@ -1156,6 +765,7 @@ export function AgentConversation({
         <button
           className="quiet-button"
           aria-label={t.agentNewConversation}
+          disabled={busy}
           title={t.agentNewConversation}
           onClick={() => void fresh().catch(notice.report)}
         >
@@ -1187,7 +797,7 @@ export function AgentConversation({
             >
               <p className="agent-instruction">{turn.instruction}</p>
               <div className="agent-response">
-                {turn.context && (
+                {turn.context && !turn.workspace && (
                   <p className="agent-turn-context muted">
                     {turn.context.research
                       ? t.agentResearchContext.replace(
@@ -1292,63 +902,45 @@ export function AgentConversation({
                           : turn.progress || t[`agentStatus_${turn.status}`]}
                   </p>
                 )}
-                {turn.proposal &&
-                  !turn.context?.research &&
-                  turn.status === "completed" && (
-                    <section
-                      className="agent-proposal"
-                      aria-label={t.agentProposal}
-                    >
-                      <p className="agent-batch-summary">
-                        {turn.proposal.batch
-                          ? t.agentBatchSummary
-                              .replace(
-                                "{changes}",
-                                String(turn.proposal.batch.changes.length),
-                              )
-                              .replace(
-                                "{unresolved}",
-                                String(
-                                  turn.proposal.batch.unresolved.reduce(
-                                    (n, item) => n + item.commentIds.length,
-                                    0,
-                                  ),
-                                ),
-                              )
-                          : t.agentProposal}
-                      </p>
-                      {turn.outcome ? (
-                        proposalControls(turn)
-                      ) : (
-                        <button
-                          className="quiet-button agent-review-link"
-                          onClick={(event) => {
-                            reviewTrigger.current = event.currentTarget;
-                            setChangeIndex(0);
-                            setReviewTurn(turn);
-                          }}
-                        >
-                          {t.agentReviewChanges}
-                        </button>
-                      )}
-                    </section>
-                  )}
-                {(["failed", "cancelled"].includes(turn.status) ||
-                  (turn.status === "completed" &&
-                    turn.context?.research &&
-                    ["unavailable", "empty", "partial"].includes(
-                      turn.context.research.status,
-                    ))) && (
-                  <button
-                    className="quiet-button agent-retry"
-                    disabled={busy}
-                    aria-label={t.agentRetryFresh}
-                    title={t.agentRetryFresh}
-                    onClick={() => void send(turn)}
-                  >
-                    <WorkspaceIcon name="retry" />
-                  </button>
+                {legacy && turn.proposal && (
+                  <details className="agent-historical-proposal">
+                    <summary>
+                      {t.agentProposal}
+                      {turn.outcome
+                        ? ` · ${turn.outcome === "applied" ? t.agentApplied : t.agentDiscarded}`
+                        : ""}
+                    </summary>
+                    {turn.proposal.batch ? (
+                      turn.proposal.batch.changes.map((change) => (
+                        <MarkdownPreview
+                          key={change.scopeId}
+                          text={change.text}
+                        />
+                      ))
+                    ) : (
+                      <MarkdownPreview text={turn.proposal.text} />
+                    )}
+                  </details>
                 )}
+                {!legacy &&
+                  index === timeline.length - 1 &&
+                  !turn.workspace?.confirmationTurnId &&
+                  (["failed", "cancelled"].includes(turn.status) ||
+                    (turn.status === "completed" &&
+                      turn.context?.research &&
+                      ["unavailable", "empty", "partial"].includes(
+                        turn.context.research.status,
+                      ))) && (
+                    <button
+                      className="quiet-button agent-retry"
+                      disabled={busy}
+                      aria-label={t.agentRetryFresh}
+                      title={t.agentRetryFresh}
+                      onClick={() => void send(turn)}
+                    >
+                      <WorkspaceIcon name="retry" />
+                    </button>
+                  )}
               </div>
             </article>
           ) : entry ? (
@@ -1386,31 +978,7 @@ export function AgentConversation({
                     <summary>{t.agentGenerationResult}</summary>
                     <MarkdownPreview text={entry.text} />
                   </details>
-                  <button
-                    onClick={() =>
-                      void openGeneration(entry).catch(notice.report)
-                    }
-                  >
-                    {entry.kind === "draft"
-                      ? generationSaved(entry)
-                        ? t.markdownOpenManuscript
-                        : t.markdownDraftPreview
-                      : t.writingOutline}
-                  </button>
                 </>
-              )}
-              {entry.status === "failed" && (
-                <button
-                  className="quiet-button agent-retry"
-                  disabled={busy}
-                  aria-label={t.agentRetryFresh}
-                  title={t.agentRetryFresh}
-                  onClick={() =>
-                    void runGeneration(entry.kind, entry.instruction)
-                  }
-                >
-                  <WorkspaceIcon name="retry" />
-                </button>
               )}
             </article>
           ) : null,
@@ -1451,7 +1019,7 @@ export function AgentConversation({
             </span>
           )}
         </div>
-        {!engine?.available && choice.engineId !== "direct-api" && (
+        {!engine?.available && (
           <p role="status" className="muted">
             {catalog.loading ? t.agentChecking : t.AGENT_UNAVAILABLE}{" "}
             <button
@@ -1462,7 +1030,11 @@ export function AgentConversation({
             </button>
           </p>
         )}
+        <p className="muted">
+          {legacy ? t.agentLegacyReadOnly : t.agentConfirmationHelp}
+        </p>
         <textarea
+          disabled={legacy}
           id="markdown-agent-composer"
           aria-label={t.agentInstruction}
           placeholder={t.agentPlaceholder}
@@ -1519,13 +1091,13 @@ export function AgentConversation({
             {more && (
               <div className="agent-add-menu">
                 <button
-                  disabled={busy || !text.trim()}
+                  disabled={busy || legacy || !engine?.available || !model}
                   onClick={() => void runGeneration("outline")}
                 >
                   {t.markdownGenerateOutline}
                 </button>
                 <button
-                  disabled={busy}
+                  disabled={busy || legacy || !engine?.available || !model}
                   onClick={() => void runGeneration("draft")}
                 >
                   {t.markdownGenerateDraft}
@@ -1534,6 +1106,8 @@ export function AgentConversation({
             )}
           </div>
           <AgentModelPicker
+            disabled={busy}
+            workspaceOnly
             catalog={catalog}
             choice={{
               engineId: choice.engineId,
@@ -1543,6 +1117,9 @@ export function AgentConversation({
                   : (model?.id ?? choice.modelId),
             }}
             change={(next) => {
+              if (running.current) return;
+              if (next.engineId !== choice.engineId)
+                void fresh(true).catch(notice.report);
               choiceEpoch.current++;
               setChoice(next);
             }}
@@ -1554,10 +1131,7 @@ export function AgentConversation({
             <button onClick={() => void stop()}>{t.agentStop}</button>
           ) : (
             <button
-              disabled={
-                (!text.trim() && !pendingQuestions && !pendingComments) ||
-                ((!engine?.available || !model) && !requestsDraft(text))
-              }
+              disabled={legacy || !text.trim() || !engine?.available || !model}
               onClick={() => void send()}
             >
               {t.agentSend}
@@ -1565,152 +1139,6 @@ export function AgentConversation({
           )}
         </div>
       </div>
-      {reviewTurn?.proposal &&
-        createPortal(
-          <dialog
-            ref={reviewDialog}
-            {...reviewBackdrop}
-            className="agent-review-dialog"
-            onKeyDown={(event) => trapDialogFocus(event, event.currentTarget)}
-            aria-label={t.agentReviewChanges}
-            onCancel={(event) => {
-              event.preventDefault();
-              dismissReview();
-            }}
-            onClose={() => setReviewTurn(null)}
-          >
-            <header className="agent-review-heading">
-              <div>
-                <h2>{t.agentReviewChanges}</h2>
-                <p className="muted">
-                  {reviewTurn.proposal.context.kind === "outline"
-                    ? t.writingOutline
-                    : t.manuscript}
-                </p>
-              </div>
-              <nav
-                className="agent-review-navigation"
-                aria-label={t.agentChangeNavigation}
-              >
-                <button
-                  disabled={changeIndex === 0}
-                  onClick={() => setChangeIndex(changeIndex - 1)}
-                >
-                  {t.agentPreviousChange}
-                </button>
-                <span>
-                  {t.agentChangePosition
-                    .replace(
-                      "{current}",
-                      String(reviewCount ? changeIndex + 1 : 0),
-                    )
-                    .replace("{total}", String(reviewCount))}
-                </span>
-                <button
-                  disabled={changeIndex + 1 >= reviewCount}
-                  onClick={() => setChangeIndex(changeIndex + 1)}
-                >
-                  {t.agentNextChange}
-                </button>
-              </nav>
-              <button
-                autoFocus
-                className="quiet-button"
-                onClick={dismissReview}
-              >
-                {t.close}
-              </button>
-            </header>
-            <div className="agent-review-body">
-              {(() => {
-                const proposal = reviewTurn.proposal!;
-                const change = reviewChange;
-                const scope = reviewScope;
-                const selection = reviewSelection;
-                const count = reviewCount;
-                return (
-                  <>
-                    {selection && (
-                      <p className="agent-change-location">
-                        {selection.quote
-                          .split("\n")
-                          .find((line) => line.trim())
-                          ?.slice(0, 100)}
-                      </p>
-                    )}
-                    {scope && (
-                      <ul className="agent-batch-comments">
-                        {scope.commentIds.map((id) => (
-                          <li key={id}>
-                            {
-                              proposal.context.batch?.comments.find(
-                                (item) => item.id === id,
-                              )?.text
-                            }
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                    {count > 0 && (
-                      <div className="agent-document-diff">
-                        {reviewLines(
-                          selection?.quote ?? "",
-                          change?.text ?? proposal.text,
-                        ).map((line, index) => (
-                          <div
-                            key={index}
-                            className={`agent-diff-line agent-diff-${line.kind}`}
-                          >
-                            <span
-                              aria-hidden="true"
-                              className="agent-diff-sign"
-                            >
-                              {line.kind === "removed"
-                                ? "−"
-                                : line.kind === "added"
-                                  ? "+"
-                                  : " "}
-                            </span>
-                            <span>{line.text || "\u00a0"}</span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                    {!!proposal.batch?.unresolved.length && (
-                      <ul className="agent-batch-unresolved">
-                        {proposal.batch.unresolved.flatMap((item) =>
-                          item.commentIds.map((id) => (
-                            <li key={id}>
-                              <span>{t[`agentBatch_${item.reason}`]}</span>:{" "}
-                              {
-                                proposal.context.batch?.comments.find(
-                                  (comment) => comment.id === id,
-                                )?.text
-                              }
-                            </li>
-                          )),
-                        )}
-                      </ul>
-                    )}
-                  </>
-                );
-              })()}
-            </div>
-            <footer className="agent-review-footer">
-              {!!reviewTurn.error && (
-                <p role="status" className="markdown-conflict">
-                  {errorMessage(reviewTurn.error, t)}
-                </p>
-              )}
-              {proposalControls(
-                reviewTurn,
-                reviewChange?.scopeId,
-                reviewSelection,
-              )}
-            </footer>
-          </dialog>,
-          document.body,
-        )}
     </div>
   );
 }

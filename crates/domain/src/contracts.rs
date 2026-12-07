@@ -2379,6 +2379,13 @@ pub struct AgentTurn {
         deserialize_with = "present_nonnull"
     )]
     pub model_id: Option<String>,
+    #[serde(
+        rename = "workspace",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nonnull"
+    )]
+    pub workspace: Option<AgentWorkspace>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2878,6 +2885,45 @@ pub struct AgentRequestDetails {
         deserialize_with = "present_nonnull"
     )]
     pub model_id: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarkdownDocumentRevision {
+    #[serde(rename = "kind")]
+    pub kind: MarkdownDocumentKind,
+    #[serde(rename = "revision", deserialize_with = "required_nullable")]
+    pub revision: Option<String>,
+    #[serde(rename = "error", deserialize_with = "required_nullable")]
+    pub error: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentWorkspace {
+    #[serde(rename = "manuscriptRevision")]
+    pub manuscript_revision: String,
+    #[serde(rename = "outlineRevision", deserialize_with = "required_nullable")]
+    pub outline_revision: Option<String>,
+    #[serde(
+        rename = "confirmationTurnId",
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present_nonnull"
+    )]
+    pub confirmation_turn_id: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentWorkspaceSendTurn {
+    #[serde(rename = "requestId")]
+    pub request_id: String,
+    #[serde(rename = "instruction")]
+    pub instruction: String,
+    #[serde(rename = "workspace")]
+    pub workspace: AgentWorkspace,
+    #[serde(rename = "engineId")]
+    pub engine_id: String,
+    #[serde(rename = "modelId")]
+    pub model_id: String,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AiCategory {

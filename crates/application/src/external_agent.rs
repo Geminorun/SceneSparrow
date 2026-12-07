@@ -1,4 +1,4 @@
-//! Project conversations with bounded native writing sessions. Engines receive text, never a project repository or path.
+//! Project conversations with bounded native writing sessions and per-turn workspace authority.
 use scenesparrow_domain::contracts::*;
 use std::{
     collections::HashMap,
@@ -25,6 +25,16 @@ pub struct CapturedDocument {
 }
 pub trait AgentDocuments: Send + Sync {
     fn authorize(&self, project: &str) -> Result<()>;
+    fn workspace_start(
+        &self,
+        _project: &str,
+        _turn: &str,
+        _context: &AgentWorkspace,
+        _write: bool,
+    ) -> Result<()> {
+        Err("AGENT_WORKSPACE_UNAVAILABLE")
+    }
+    fn workspace_end(&self, _project: &str, _turn: &str, _confirmed_stop: bool) {}
     fn capture(&self, project: &str, attachment: &AgentAttachment) -> Result<CapturedDocument>;
     fn research(
         &self,
@@ -128,6 +138,23 @@ pub struct AgentInput {
     pub context: AgentContext,
     pub text: String,
 }
+/// Only human conversation crosses this port; project context stays on disk.
+pub struct WorkspaceAgentInput {
+    pub engine_id: String,
+    pub model_id: String,
+    pub project_id: String,
+    pub write_grant: bool,
+    pub instruction: String,
+    pub history: Vec<WorkspaceMessage>,
+}
+pub enum WorkspaceRole {
+    User,
+    Assistant,
+}
+pub struct WorkspaceMessage {
+    pub role: WorkspaceRole,
+    pub text: String,
+}
 pub enum AgentDelta {
     /// Internal allowlisted payload; never publish through the event stream.
     Request(AgentRequestPayload),
@@ -163,6 +190,16 @@ pub fn batch_output(raw: &str) -> Result<AgentOutput> {
 /// Only final structured output may contain a replacement; streamed partials are display-only.
 /// Batch native token deltas before emitting; MAX_EVENTS is a retained-session storage guard.
 pub trait WritingAgent: Send + Sync {
+    /// A returned STOP_UNCONFIRMED error requires the caller to retain its write fence.
+    /// Every other result from a supported workspace runner confirms native writer exit.
+    fn run_workspace(
+        &self,
+        _input: WorkspaceAgentInput,
+        _cancelled: Arc<AtomicBool>,
+        _emit: &mut dyn FnMut(AgentDelta) -> Result<()>,
+    ) -> Result<AgentOutput> {
+        Err("AGENT_WORKSPACE_UNAVAILABLE")
+    }
     /// Read cached availability only. Discovery and authentication I/O happen outside this call.
     fn check(&self, engine: &str, model: &str) -> Result<()>;
     fn catalog(&self) -> Result<Vec<AgentEngine>> {
@@ -211,12 +248,19 @@ impl Session {
 }
 pub struct AgentDispatch {
     pub input: AgentInput,
+    pub workspace: Option<WorkspaceAgentInput>,
     pub cancelled: Arc<AtomicBool>,
 }
 pub struct AgentSessions {
     documents: Arc<dyn AgentDocuments>,
     adapter: Arc<dyn WritingAgent>,
     sessions: Mutex<HashMap<String, Session>>,
+}
+pub fn explicit_confirmation(text: &str) -> bool {
+    matches!(
+        text.trim().trim_end_matches(['。', '.', '!', '！']),
+        "按这个改" | "就按这个改" | "确认修改" | "我确认此计划" | "I confirm the plan"
+    )
 }
 fn identifier(value: &str) -> bool {
     !value.is_empty()
@@ -242,7 +286,10 @@ fn session<'a>(
     }
     s.touched = Instant::now();
     for t in &mut s.turns {
-        if t.view.status == AgentTurnStatus::Running && t.started.elapsed() >= TURN_TIMEOUT {
+        if t.view.status == AgentTurnStatus::Running
+            && t.view.workspace.is_none()
+            && t.started.elapsed() >= TURN_TIMEOUT
+        {
             settle(
                 t,
                 &s.view,
@@ -720,11 +767,49 @@ impl AgentSessions {
             request,
         })
     }
+    pub fn start_workspace(
+        &self,
+        project: &str,
+        id: &str,
+        request: AgentWorkspaceSendTurn,
+    ) -> Result<(AgentTurn, Option<AgentDispatch>)> {
+        let attachment = AgentAttachment {
+            kind: MarkdownDocumentKind::Manuscript,
+            revision: None,
+            source_digest: String::new(),
+            selection: None,
+            buffer: None,
+            research: None,
+            question_id: None,
+        };
+        self.start_internal(
+            project,
+            id,
+            AgentSendTurn {
+                request_id: request.request_id,
+                instruction: request.instruction,
+                attachment,
+                capture_request: None,
+                engine_id: Some(request.engine_id),
+                model_id: Some(request.model_id),
+            },
+            Some(request.workspace),
+        )
+    }
     pub fn start(
         &self,
         project: &str,
         id: &str,
         request: AgentSendTurn,
+    ) -> Result<(AgentTurn, Option<AgentDispatch>)> {
+        self.start_internal(project, id, request, None)
+    }
+    fn start_internal(
+        &self,
+        project: &str,
+        id: &str,
+        request: AgentSendTurn,
+        workspace: Option<AgentWorkspace>,
     ) -> Result<(AgentTurn, Option<AgentDispatch>)> {
         self.restore(project, id)?;
         let mut sessions = self
@@ -740,6 +825,7 @@ impl AgentSessions {
             // Capture preferences never change a paid request's identity, including after restart.
             return if t.request.instruction == request.instruction
                 && t.request.attachment == request.attachment
+                && t.view.workspace == workspace
                 && request.engine_id.is_some() == request.model_id.is_some()
                 && t.view.engine_id.as_deref().unwrap_or(&s.view.engine_id)
                     == request.engine_id.as_deref().unwrap_or(&s.view.engine_id)
@@ -766,7 +852,52 @@ impl AgentSessions {
         if s.turns.len() >= MAX_TURNS {
             return Err("AGENT_TURN_LIMIT");
         }
-        let mut captured = self.documents.capture(project, &request.attachment)?;
+        if let Some(context) = &workspace {
+            self.documents.authorize(project)?;
+            if let Some(previous) = &context.confirmation_turn_id {
+                let plan = s.turns.last().ok_or("AGENT_CONFIRMATION_INVALID")?;
+                let baseline = plan
+                    .view
+                    .workspace
+                    .as_ref()
+                    .ok_or("AGENT_CONFIRMATION_INVALID")?;
+                if !explicit_confirmation(&request.instruction)
+                    || plan.view.id != *previous
+                    || plan.view.status != AgentTurnStatus::Completed
+                    || plan.view.reply.trim().is_empty()
+                    || baseline.confirmation_turn_id.is_some()
+                    || baseline.manuscript_revision != context.manuscript_revision
+                    || baseline.outline_revision != context.outline_revision
+                    || plan.view.engine_id.as_deref() != request.engine_id.as_deref()
+                {
+                    return Err("AGENT_CONFIRMATION_INVALID");
+                }
+            } else if explicit_confirmation(&request.instruction) {
+                return Err("AGENT_CONFIRMATION_INVALID");
+            }
+            if s.turns.iter().any(|t| {
+                t.view.workspace.is_none()
+                    || t.view.engine_id.as_deref() != request.engine_id.as_deref()
+            }) {
+                return Err("AGENT_CONTEXT_STALE");
+            }
+        }
+        let mut captured = if workspace.is_some() {
+            CapturedDocument {
+                text: String::new(),
+                context: AgentContext {
+                    project_id: project.into(),
+                    kind: MarkdownDocumentKind::Manuscript,
+                    revision: None,
+                    source_digest: String::new(),
+                    selection: None,
+                    batch: None,
+                    research: None,
+                },
+            }
+        } else {
+            self.documents.capture(project, &request.attachment)?
+        };
         if request.attachment.research == Some(true) {
             let quote = captured
                 .context
@@ -817,6 +948,7 @@ impl AgentSessions {
             s.view.title = request.instruction.trim().chars().take(60).collect();
         }
         let view = AgentTurn {
+            workspace: workspace.clone(),
             engine_id: Some(engine_id.clone()),
             model_id: Some(model_id.clone()),
             id: Uuid::new_v4().to_string(),
@@ -837,7 +969,60 @@ impl AgentSessions {
             apply_error: None,
         };
         let cancelled = Arc::new(AtomicBool::new(false));
+        let workspace_input = if let Some(context) = &workspace {
+            let mut recent = vec![];
+            let mut bytes = serde_json::to_string(&request.instruction)
+                .map_err(|_| "AGENT_CONTEXT_LIMIT")?
+                .len()
+                + 128;
+            for turn in s
+                .turns
+                .iter()
+                .rev()
+                .filter(|turn| turn.view.status == AgentTurnStatus::Completed)
+                .take(8)
+            {
+                let pair_bytes = serde_json::to_string(&[&turn.view.instruction, &turn.view.reply])
+                    .map_err(|_| "AGENT_CONTEXT_LIMIT")?
+                    .len()
+                    + 128;
+                if bytes + pair_bytes > 512 * 1024 {
+                    break;
+                }
+                bytes += pair_bytes;
+                recent.push(turn);
+            }
+            if context.confirmation_turn_id.is_some() && recent.is_empty() {
+                return Err("AGENT_CONTEXT_LIMIT");
+            }
+            Some(WorkspaceAgentInput {
+                engine_id: engine_id.clone(),
+                model_id: model_id.clone(),
+                project_id: project.into(),
+                write_grant: context.confirmation_turn_id.is_some(),
+                instruction: request.instruction.clone(),
+                history: recent
+                    .into_iter()
+                    .rev()
+                    .flat_map(|turn| {
+                        [
+                            WorkspaceMessage {
+                                role: WorkspaceRole::User,
+                                text: turn.view.instruction.clone(),
+                            },
+                            WorkspaceMessage {
+                                role: WorkspaceRole::Assistant,
+                                text: turn.view.reply.clone(),
+                            },
+                        ]
+                    })
+                    .collect(),
+            })
+        } else {
+            None
+        };
         let dispatch = AgentDispatch {
+            workspace: workspace_input,
             input: AgentInput {
                 capture_request: request.capture_request == Some(true),
                 history: {
@@ -928,6 +1113,32 @@ impl AgentSessions {
         let turn = dispatch.input.turn_id.clone();
         if dispatch.cancelled.load(Ordering::Acquire) {
             let _ = self.release_dispatch(&project, &id, &turn);
+            let _ = self.finish(&project, &id, &turn, Err("AGENT_CANCELLED"));
+            return;
+        }
+        if let Some(input) = dispatch.workspace.take() {
+            let context = self
+                .read(&project, &id)
+                .ok()
+                .and_then(|s| s.turns.into_iter().find(|t| t.id == turn))
+                .and_then(|t| t.workspace);
+            let result = context.ok_or("AGENT_CONTEXT_INVALID").and_then(|context| {
+                self.documents
+                    .workspace_start(&project, &turn, &context, input.write_grant)?;
+                let result = self
+                    .adapter
+                    .run_workspace(input, dispatch.cancelled, &mut |delta| {
+                        self.emit(&project, &id, &turn, delta)
+                    });
+                self.documents.workspace_end(
+                    &project,
+                    &turn,
+                    !matches!(result, Err("AGENT_WORKSPACE_STOP_UNCONFIRMED")),
+                );
+                result
+            });
+            let _ = self.release_dispatch(&project, &id, &turn);
+            let _ = self.finish(&project, &id, &turn, result);
             return;
         }
         let result = (|| {
@@ -1057,8 +1268,16 @@ impl AgentSessions {
         if t.view.status != AgentTurnStatus::Running {
             return Ok(());
         }
+        if t.view.workspace.is_some() && t.cancelled.load(Ordering::Acquire) {
+            let code = output.err().filter(|code| *code != "AGENT_CANCELLED");
+            settle(t, &s.view, AgentTurnStatus::Cancelled, code, String::new());
+            return self.persist(s);
+        }
         // Validate the complete result before publishing any proposal. Failures retain display partials only.
         let output = match output.and_then(|mut o| {
+            if t.view.workspace.is_some() && (o.replacement.is_some() || o.changes.is_some()) {
+                return Err("AGENT_CAPABILITY_DENIED");
+            }
             if t.view.context.research.is_some() && (o.replacement.is_some() || o.changes.is_some())
             {
                 return Err("AGENT_CAPABILITY_DENIED");
@@ -1186,7 +1405,11 @@ impl AgentSessions {
             .iter_mut()
             .find(|t| t.view.id == turn)
             .ok_or("AGENT_TURN_NOT_FOUND")?;
-        settle(t, &s.view, AgentTurnStatus::Cancelled, None, String::new());
+        if t.view.workspace.is_some() && t.engine_pending {
+            t.cancelled.store(true, Ordering::Release);
+        } else {
+            settle(t, &s.view, AgentTurnStatus::Cancelled, None, String::new());
+        }
         let result = t.view.clone();
         self.persist(s)?;
         Ok(result)

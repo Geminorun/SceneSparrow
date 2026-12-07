@@ -402,6 +402,7 @@ async function writingFlow(harness) {
     );
     assert.equal(await readFile(manuscript, "utf8"), output);
     assert.deepEqual((await readdir(join(root, project.projectId))).sort(), [
+      "AGENTS.md",
       "conversations",
       "manuscript.md",
       "outline.md",

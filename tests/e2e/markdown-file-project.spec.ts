@@ -418,76 +418,16 @@ test("MFP-AC04: a real stale save retains local text and prevents project switch
   );
 });
 
-async function mockWriting(
-  page: Page,
-  reply: (kind: string) => Promise<string> | string,
-) {
-  const submitted: any[] = [];
-  const results: any[] = [];
-  await page.route(
-    /\/api\/v1\/markdown-projects\/[^/]+\/agent\/sessions\/[^/]+$/,
-    async (route) => {
-      if (route.request().method() !== "GET") return route.continue();
-      const response = await route.fetch();
-      const owner = await response.json();
-      owner.generations = results
-        .filter((entry) => entry.conversationId === owner.id)
-        .map(({ conversationId, ...entry }) => entry);
-      await route.fulfill({ response, json: owner });
-    },
+// Seed saved file content for editor/lock tests; live Agent generation now uses workspace plans.
+async function seedOutline(page: Page, text: string) {
+  const current = await outlineFile(page);
+  const response = await page.request.post(
+    `/api/v1/markdown-projects/${projectId(page)}/documents/outline`,
+    { data: { revision: current.revision, text } },
   );
-  await page.route("**/api/v1/ai/configuration", (route) =>
-    route.fulfill({
-      json: { configuration: { fingerprint: "browser-fixture" } },
-    }),
-  );
-  await page.route("**/api/v1/markdown-projects/*/writing", async (route) => {
-    const body = route.request().postDataJSON();
-    submitted.push(body);
-    try {
-      const text = await reply(body.kind);
-      results.push({
-        conversationId: body.conversationId,
-        id: body.actionId,
-        kind: body.kind,
-        instruction: body.brief,
-        text,
-        status: "completed",
-        errorCode: null,
-        revision: body.revision,
-        outlineRevision: body.outlineRevision ?? null,
-        createdAt: Date.now(),
-      });
-      await route.fulfill({ json: { actionId: body.actionId, text } });
-    } catch {
-      /* A project switch or navigation can close the requesting page. */
-    }
-  });
-  return submitted;
-}
-async function openGenerationMenu(page: Page, label = "Add action") {
-  if (!(await page.locator(".agent-add-menu").isVisible()))
-    await page.getByRole("button", { name: label, exact: true }).click();
-}
-async function generateFromComposer(page: Page, kind: "outline" | "draft") {
-  if (kind === "draft") page.once("dialog", (dialog) => dialog.accept());
-  await openGenerationMenu(page);
-  await page
-    .getByRole("button", {
-      name:
-        kind === "outline" ? "Generate Outline" : "Write Draft from Outline",
-      exact: true,
-    })
-    .click();
-}
-async function beginWriting(page: Page) {
-  await page
-    .getByRole("textbox", { name: "Message to Agent", exact: true })
-    .fill("Write a bilingual story");
-  await generateFromComposer(page, "outline");
-  await expect(
-    page.getByRole("textbox", { name: "Editable outline", exact: true }),
-  ).toHaveText("OutlineOpening");
+  expect(response.ok()).toBe(true);
+  await page.reload();
+  await outlineTab(page);
 }
 async function savedFile(page: Page) {
   return page.evaluate(async () => {
@@ -495,265 +435,6 @@ async function savedFile(page: Page) {
     return (await fetch(`/api/v1/markdown-projects/${id}`)).json();
   });
 }
-
-test("@web-smoke WWP-AC10: generated drafts save directly and reopen with both files", async ({
-  page,
-}) => {
-  const submitted = await mockWriting(page, (kind) =>
-    kind === "outline"
-      ? "# Outline\n\n- Opening"
-      : "# Draft\n\nGenerated 中文.",
-  );
-  await page.goto("/");
-  await preferences(page, "off");
-  await beginWriting(page);
-  await outlineEditor(page).locator("li").click();
-  await outlineEditor(page).press("End");
-  await outlineEditor(page).pressSequentially(" user ending");
-  await generateFromComposer(page, "draft");
-  await expect(editor(page)).toHaveText("DraftGenerated 中文.");
-  await expect(editor(page).locator("script")).toHaveCount(0);
-  await expect(
-    page.getByRole("button", { name: "Outline preview", exact: true }),
-  ).toHaveCount(0);
-  expect(submitted[1].outline).toContain("Opening user ending");
-  expect((await savedFile(page)).text).toBe("# Draft\n\nGenerated 中文.");
-  await expect(
-    page.getByRole("region", { name: "Draft preview", exact: true }),
-  ).toHaveCount(0);
-  await expect(page.locator(".agent-turn").last()).toContainText(
-    "Saved to manuscript.md",
-  );
-  await outlineTab(page);
-  await page
-    .getByRole("button", { name: "Open manuscript", exact: true })
-    .click();
-  await expect(editor(page)).toBeVisible();
-  await page.reload();
-  await expect(editor(page)).toHaveText("DraftGenerated 中文.");
-  await outlineTab(page);
-  await expect(outlineEditor(page)).toContainText("Opening user ending");
-  await page
-    .getByRole("button", { name: "Open manuscript", exact: true })
-    .click();
-  await expect(editor(page)).toBeVisible();
-  await editor(page).fill("Later saved manuscript edits");
-  await save(page);
-  await expect(page.getByTestId("save-status")).toHaveText("Saved");
-  const laterSaved = (await savedFile(page)).text;
-  await page.reload();
-  await expect(editor(page)).toHaveText("Later saved manuscript edits");
-  const result = page.locator(".agent-turn").last();
-  await expect(result).not.toContainText("Saved to manuscript.md");
-  await result.getByText("Generated result", { exact: true }).click();
-  await expect(
-    result
-      .locator(".markdown-preview")
-      .getByRole("heading", { name: "Draft", exact: true }),
-  ).toBeVisible();
-  await expect(result.locator(".markdown-preview p")).toHaveText(
-    "Generated 中文.",
-  );
-  await result
-    .getByRole("button", { name: "Draft preview", exact: true })
-    .click();
-  await expect(page.getByRole("alert")).toContainText(
-    "changed since generation began",
-  );
-  expect((await savedFile(page)).text).toBe(laterSaved);
-});
-
-test("WFW-AC04: repeated clicks dispatch once, typing stays writable, conflicts retain both texts and switched projects ignore late drafts", async ({
-  page,
-}) => {
-  let release!: (value: string) => void;
-  let held = new Promise<string>((resolve) => {
-    release = resolve;
-  });
-  const submitted = await mockWriting(page, (kind) =>
-    kind === "outline" ? "# Outline\n\n- Opening" : held,
-  );
-  await page.goto("/");
-  await preferences(page, "off");
-  await editor(page).fill("Initial manuscript");
-  await save(page);
-  await expect(page.getByTestId("save-status")).toHaveText("Saved");
-  await beginWriting(page);
-  await manuscript(page);
-  await openGenerationMenu(page);
-  const generate = page.getByRole("button", {
-    name: "Write Draft from Outline",
-    exact: true,
-  });
-  page.once("dialog", (dialog) => dialog.accept());
-  await generate.evaluate((button) => {
-    (button as HTMLButtonElement).click();
-    (button as HTMLButtonElement).click();
-  });
-  await expect.poll(() => submitted.length).toBe(2);
-  await expect(editor(page)).toBeEditable();
-  await editor(page).fill("Newer local writing during generation");
-  release("# Unapplied draft\n\nGenerated text");
-  const preview = page.getByRole("region", {
-    name: "Draft preview",
-    exact: true,
-    includeHidden: true,
-  });
-  await expect(preview).toContainText(
-    "The manuscript or outline changed since generation began.",
-  );
-  await expect(
-    preview.getByRole("button", { name: "Use Draft", exact: true }),
-  ).toBeDisabled();
-  await expect(editor(page)).toHaveText(
-    "Newer local writing during generation",
-  );
-  expect((await savedFile(page)).text).toBe("Initial manuscript");
-  await expect(preview).toContainText("Unapplied draft");
-  held = new Promise<string>((resolve) => {
-    release = resolve;
-  });
-  await generateFromComposer(page, "draft");
-  await expect.poll(() => submitted.length).toBe(3);
-  await projectAction(page, "New project");
-  await expect(editor(page)).toHaveText("");
-  release("# Late draft from previous project");
-  await expect(
-    page.getByRole("region", { name: "Draft preview", exact: true }),
-  ).toHaveCount(0);
-  await expect(editor(page)).toHaveText("");
-});
-
-test("WFW-AC03–04: in-flight adoption preserves newer input and pauses autosave until an explicit save", async ({
-  page,
-}) => {
-  await mockWriting(page, (kind) =>
-    kind === "outline"
-      ? "# Outline\n\n- Opening"
-      : "# Adopted draft\n\nSaved generation",
-  );
-  await page.goto("/");
-  await editor(page).fill("Initial manuscript");
-  await save(page);
-  await expect(page.getByTestId("save-status")).toHaveText("Saved");
-  await preferences(page, "after_delay");
-  await preferences(page, "after_delay", "5");
-  await beginWriting(page);
-  await manuscript(page);
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  let saved!: () => void;
-  const arrived = new Promise<void>((resolve) => {
-    saved = resolve;
-  });
-  await page.route(/\/api\/v1\/markdown-projects\/[^/]+$/, async (route) => {
-    if (route.request().method() !== "POST") return route.continue();
-    const response = await route.fetch();
-    saved();
-    await gate;
-    await route.fulfill({ response });
-  });
-  await generateFromComposer(page, "draft");
-  await arrived;
-  await manuscript(page);
-  await editor(page).fill("Newer local keystrokes while adopting");
-  release();
-  await expect(
-    page.getByRole("region", { name: "Draft preview", exact: true }),
-  ).toHaveCount(0);
-  await expect(editor(page)).toHaveText(
-    "Newer local keystrokes while adopting",
-  );
-  await expect(
-    page.locator(".manuscript-main > .markdown-conflict"),
-  ).toContainText("autosave is paused");
-  await page.waitForTimeout(5500);
-  expect((await savedFile(page)).text).toBe(
-    "# Adopted draft\n\nSaved generation",
-  );
-  await save(page);
-  await expect(page.getByTestId("save-status")).toHaveText("Saved");
-  expect((await savedFile(page)).text).toBe(
-    "Newer local keystrokes while adopting",
-  );
-});
-
-test("@web-smoke WFW-AC04: model errors use the selected locale and retain the manuscript and outline", async ({
-  page,
-}) => {
-  await mockWriting(page, () => "# Outline\n\n- Opening");
-  await page.goto("/");
-  await editor(page).fill("Keep my manuscript");
-  await beginWriting(page);
-  await manuscript(page);
-  await page.route("**/api/v1/markdown-projects/*/writing", (route) =>
-    route.fulfill({ status: 422, json: { code: "PROVIDER_SERVER_FAILED" } }),
-  );
-  await page
-    .getByRole("combobox", { name: "Language", exact: true })
-    .selectOption("zh-CN");
-  page.once("dialog", (dialog) => dialog.accept());
-  await openGenerationMenu(page, "添加操作");
-  await page
-    .getByRole("button", { name: "根据大纲写草稿", exact: true })
-    .click();
-  await expect(
-    page.getByText("上游服务返回服务器错误。请稍后重试。", { exact: true }),
-  ).toBeVisible();
-  await expect(page.locator("#markdown-editor")).toHaveText(
-    "Keep my manuscript",
-  );
-  await expect(page.locator("#markdown-outline-editor")).toHaveText(
-    "OutlineOpening",
-  );
-});
-
-test("WFW-AC03: adoption waits for an in-flight save of exactly the captured text and keeps its valid revision", async ({
-  page,
-}) => {
-  await mockWriting(page, (kind) =>
-    kind === "outline"
-      ? "# Outline\n\n- Opening"
-      : "# Draft after pending save",
-  );
-  await page.goto("/");
-  await preferences(page, "off");
-  await editor(page).fill("Saved baseline");
-  await save(page);
-  await expect(page.getByTestId("save-status")).toHaveText("Saved");
-  await beginWriting(page);
-  await manuscript(page);
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  let saved!: () => void;
-  const arrived = new Promise<void>((resolve) => {
-    saved = resolve;
-  });
-  let writes = 0;
-  await page.route(/\/api\/v1\/markdown-projects\/[^/]+$/, async (route) => {
-    if (route.request().method() !== "POST") return route.continue();
-    writes++;
-    const response = await route.fetch();
-    if (writes === 1) {
-      saved();
-      await gate;
-    }
-    await route.fulfill({ response });
-  });
-  await editor(page).fill("Captured buffered text");
-  await save(page);
-  await arrived;
-  await generateFromComposer(page, "draft");
-  expect(writes).toBe(1);
-  release();
-  await expect(editor(page)).toHaveText("Draft after pending save");
-  expect(writes).toBe(2);
-  expect((await savedFile(page)).text).toBe("# Draft after pending save");
-});
 
 async function packageFrom(page: Page) {
   const downloaded = page.waitForEvent("download");
@@ -1161,98 +842,6 @@ test("MOR-AC02: delayed autosave retains its document across a tab switch", asyn
     .toBe("Independent delayed manuscript");
 });
 
-test("MOR-AC03: blank brief, failed outline save prevents dispatch, stale draft remains for review", async ({
-  page,
-}) => {
-  let release!: (text: string) => void;
-  const held = new Promise<string>((resolve) => {
-    release = resolve;
-  });
-  const submitted = await mockWriting(page, () => held);
-  await page.goto("/");
-  await expect(editor(page)).toBeVisible();
-  await preferences(page, "off");
-  await outlineTab(page);
-  await outlineEditor(page).fill("# Saved outline\n\nUser plan");
-  await page.route(
-    "**/api/v1/markdown-projects/*/documents/outline",
-    (route) =>
-      route.request().method() === "POST"
-        ? route.fulfill({ status: 409, json: { code: "MARKDOWN_CONFLICT" } })
-        : route.continue(),
-  );
-  await generateFromComposer(page, "draft");
-  await expect(page.getByRole("alert")).toBeVisible();
-  expect(submitted).toHaveLength(0);
-  await expect(outlineEditor(page)).toContainText("User plan");
-  await page.unroute("**/api/v1/markdown-projects/*/documents/outline");
-  await generateFromComposer(page, "draft");
-  await expect.poll(() => submitted.length).toBe(1);
-  expect(submitted[0].brief).toBe("");
-  expect(submitted[0].outlineRevision).toBe((await outlineFile(page)).revision);
-  await outlineEditor(page).fill("Newer outline while generating");
-  release("# Earlier draft\n\nKeep for review");
-  const preview = page.getByRole("region", {
-    name: "Draft preview",
-    exact: true,
-  });
-  await expect(preview).toContainText("changed since generation began");
-  await expect(
-    preview.getByRole("button", { name: "Use Draft", exact: true }),
-  ).toBeDisabled();
-  await expect(preview).toContainText("Keep for review");
-  expect((await savedFile(page)).text).toBe("");
-  await outlineTab(page);
-  await expect(outlineEditor(page)).toHaveText(
-    "Newer outline while generating",
-  );
-});
-
-test("MOR-AC03: an outline saved in another browser atomically rejects draft adoption and retains preview", async ({
-  page,
-}) => {
-  let release!: (text: string) => void;
-  const held = new Promise<string>((resolve) => {
-    release = resolve;
-  });
-  const submitted = await mockWriting(page, () => held);
-  await page.goto("/");
-  await expect(editor(page)).toBeVisible();
-  await preferences(page, "off");
-  await outlineTab(page);
-  await outlineEditor(page).fill("Original outline");
-  await generateFromComposer(page, "draft");
-  const preview = page.getByRole("region", {
-    name: "Draft preview",
-    exact: true,
-  });
-  await expect.poll(() => submitted.length).toBe(1);
-  const outline = await outlineFile(page);
-  expect(
-    (
-      await page.request.post(
-        `/api/v1/markdown-projects/${projectId(page)}/documents/outline`,
-        {
-          data: {
-            revision: outline.revision,
-            text: "Outline changed in another browser",
-          },
-        },
-      )
-    ).ok(),
-  ).toBe(true);
-  release("# Retained draft\n\nEarlier saved outline");
-  await expect(preview).toContainText("changed since generation began");
-  await expect(
-    preview.getByRole("button", { name: "Use Draft", exact: true }),
-  ).toBeDisabled();
-  await expect(preview).toContainText("Retained draft");
-  expect((await savedFile(page)).text).toBe("");
-  expect((await outlineFile(page)).text).toBe(
-    "Outline changed in another browser",
-  );
-});
-
 test("MOR-AC01: unavailable outline retains independent manuscript access without becoming an absent outline", async ({
   page,
 }) => {
@@ -1282,54 +871,6 @@ test("MOR-AC01: unavailable outline retains independent manuscript access withou
   await expect(
     fileMenu(page).getByRole("menuitem", { name: "Save", exact: true }),
   ).toBeDisabled();
-});
-
-test("MOR-AC03: regeneration confirms replacement and retains a result if the outline changed", async ({
-  page,
-}) => {
-  let release!: (text: string) => void;
-  const held = new Promise<string>((resolve) => {
-    release = resolve;
-  });
-  const submitted = await mockWriting(page, () => held);
-  await page.goto("/");
-  await expect(editor(page)).toBeVisible();
-  await preferences(page, "off");
-  await outlineTab(page);
-  await outlineEditor(page).fill("Keep this accepted outline");
-  await save(page);
-  await expect(page.getByTestId("save-status")).toHaveText("Saved");
-  await page
-    .getByRole("textbox", { name: "Message to Agent", exact: true })
-    .fill("Revise the outline");
-  await openGenerationMenu(page);
-  const regenerate = page.getByRole("button", {
-    name: "Generate Outline",
-    exact: true,
-  });
-  page.once("dialog", (dialog) => dialog.dismiss());
-  await regenerate.click();
-  await expect(
-    page.getByRole("textbox", { name: "Message to Agent", exact: true }),
-  ).toHaveValue("Revise the outline");
-  expect(submitted).toHaveLength(0);
-  page.once("dialog", (dialog) => dialog.accept());
-  await generateFromComposer(page, "outline");
-  await expect.poll(() => submitted.length).toBe(1);
-  await outlineEditor(page).fill("Newer local outline");
-  release("# Proposed earlier outline");
-  const retained = page.getByText("Generated result", {
-    exact: true,
-  });
-  await retained.click();
-  await expect(
-    page.locator(".agent-turn").getByRole("heading", {
-      name: "Proposed earlier outline",
-      exact: true,
-    }),
-  ).toBeVisible();
-  expect((await outlineFile(page)).text).toBe("Keep this accepted outline");
-  await expect(outlineEditor(page)).toHaveText("Newer local outline");
 });
 
 async function selectBlocks(
@@ -1438,16 +979,14 @@ test("@web-smoke MOR-AC04: shared block locks survive reload, guard source and v
   await expect(editor(page)).toHaveText("Protected manuscript paragraph");
 });
 
-test("@web-smoke MOR-AC04–05: a generated outline with unsupported syntax is editable, lockable, and commentable", async ({
+test("@web-smoke MOR-AC04–05: a saved outline with unsupported syntax is editable, lockable, and commentable", async ({
   page,
 }) => {
   const raw =
     "\ufeff# 大纲\r\n\r\n> source-only quote\r\n\r\n- 中文目标\r\n- Unlocked\r\n";
-  await mockWriting(page, () => raw);
   await page.goto("/");
   await preferences(page, "off");
-  await page.getByRole("textbox", { name: "Message to Agent" }).fill("Write");
-  await generateFromComposer(page, "outline");
+  await seedOutline(page, raw);
   const fallback = page.locator(".outline-surface .source-fallback");
   const input = fallback.getByRole("textbox", { name: "Editable outline" });
   const visible = "# 大纲\n\n> source-only quote\n\n- 中文目标\n- Unlocked\n";
@@ -1626,7 +1165,11 @@ test("@web-smoke MOR-AC05: multi-block comments follow outline, survive edits an
 test("@web-smoke MOR-AC06: comment proposal previews only its scope and a hidden live lock blocks adoption", async ({
   page,
 }) => {
-  await mockWriting(page, () => "unused");
+  await page.route("**/api/v1/ai/configuration", (route) =>
+    route.fulfill({
+      json: { configuration: { fingerprint: "browser-fixture" } },
+    }),
+  );
   await page.goto("/");
   await preferences(page, "off");
   const raw = "# Scope\n\nTarget paragraph 中文\n\nUntouched tail";
@@ -2003,17 +1546,13 @@ for (const width of [1280, 960]) {
     await page.setViewportSize({ width, height: 720 });
     const raw =
       "\ufeff# 城市之声 · City voices\r\n\r\n---\r\n\r\nA **quiet** opening.\r\n\r\n* 街道清晨\r\n  * *Nested* detail\r\n\r\nReview this passage 中文.\r\n";
-    await mockWriting(page, () => raw);
     await page.goto("/");
     await preferences(page, "off");
+    await seedOutline(page, raw);
     if (width === 960)
       await page
         .getByRole("button", { name: "Open assistant", exact: true })
         .click();
-    await page
-      .getByRole("textbox", { name: "Message to Agent" })
-      .fill("Write a bilingual outline");
-    await generateFromComposer(page, "outline");
     const outline = outlineEditor(page);
     if (width === 960)
       await page
@@ -2444,89 +1983,6 @@ for (const kind of ["manuscript", "outline"] as const) {
     await expect(target.locator("h1")).toHaveText("保留标题");
   });
 }
-
-test("WWP-AC01 visible draft actions read locked outlines and preserve composer input", async ({
-  page,
-}) => {
-  let release!: (text: string) => void;
-  const held = new Promise<string>((resolve) => {
-    release = resolve;
-  });
-  const submitted = await mockWriting(page, () => held);
-  await page.goto("/");
-  await preferences(page, "off");
-  await outlineTab(page);
-  await outlineEditor(page).fill("# Locked plan\n\n- Opening");
-  await save(page);
-  await expect(page.getByTestId("save-status")).toHaveText("Saved");
-  const outline = await outlineFile(page);
-  const { sourceBlocks } =
-    await import("../../packages/editor-ui/src/markdown/source-projection");
-  const block = sourceBlocks(outline.text)[0]!;
-  const locked = await page.request.post(
-    `/api/v1/markdown-projects/${projectId(page)}/documents/outline/annotations`,
-    {
-      data: {
-        action: "lock",
-        revision: outline.revision,
-        ranges: [
-          {
-            start: Buffer.byteLength(outline.text.slice(0, block.start)),
-            end: Buffer.byteLength(outline.text.slice(0, block.end)),
-          },
-        ],
-      },
-    },
-  );
-  expect(locked.ok()).toBe(true);
-  await page.reload();
-  await outlineTab(page);
-  await expect(
-    outlineEditor(page).locator(".markdown-locked-block"),
-  ).toHaveCount(1);
-  const composer = page.getByRole("textbox", {
-    name: "Message to Agent",
-    exact: true,
-  });
-  await composer.fill("Unrelated unsent message 中文");
-  await page
-    .getByRole("button", { name: "Close assistant", exact: true })
-    .click();
-  const action = page.getByRole("button", {
-    name: "Write from outline",
-    exact: true,
-  });
-  await action.evaluate((button) => {
-    (button as HTMLButtonElement).click();
-    (button as HTMLButtonElement).click();
-  });
-  await expect.poll(() => submitted.length).toBe(1);
-  await expect(action).toBeDisabled();
-  await expect(
-    page
-      .locator(".manuscript-header")
-      .getByText("Generating… You can keep writing.", { exact: true }),
-  ).toBeVisible();
-  expect(submitted[0].brief).toBe("");
-  expect(submitted[0].outline).toBe(outline.text);
-  await manuscript(page);
-  release("# Draft from locked outline");
-  await page
-    .getByRole("button", { name: "Open assistant", exact: true })
-    .click();
-  await expect(composer).toHaveValue("Unrelated unsent message 中文");
-  await expect(page.locator("#markdown-editor")).toBeVisible();
-  await expect(
-    page.getByRole("region", { name: "Draft preview", exact: true }),
-  ).not.toBeVisible();
-  await expect(editor(page)).toContainText("Draft from locked outline");
-  expect((await savedFile(page)).text).toBe("# Draft from locked outline");
-  await page
-    .getByRole("button", { name: "Open manuscript", exact: true })
-    .click();
-  await expect(editor(page)).toBeVisible();
-  await expect(composer).toHaveValue("Unrelated unsent message 中文");
-});
 
 test("WWP-AC03–04: document menus lock all without a selection and source comments retain selection through IME", async ({
   page,
@@ -2976,95 +2432,6 @@ test("WWP-AC11: Outline comes first and live rendered manuscript statistics reta
   await expect(editor(page)).toBeFocused();
   await expect(footer).toContainText("12 words");
   await expect(footer).not.toContainText("selected words");
-});
-
-test("WWP-AC10: replacement confirms before dispatch and switched tabs keep their view after direct save", async ({
-  page,
-}) => {
-  let release!: (text: string) => void;
-  const held = new Promise<string>((resolve) => {
-    release = resolve;
-  });
-  const submitted = await mockWriting(page, () => held);
-  await page.goto("/");
-  await preferences(page, "off");
-  await outlineTab(page);
-  await outlineEditor(page).fill("Saved plan");
-  await manuscript(page);
-  await editor(page).fill("Existing manuscript");
-  await save(page);
-  await expect(page.getByTestId("save-status")).toHaveText("Saved");
-  await openGenerationMenu(page);
-  page.once("dialog", (dialog) => dialog.dismiss());
-  await page
-    .getByRole("button", { name: "Write Draft from Outline", exact: true })
-    .click();
-  await expect(
-    page.locator(".agent-turn[data-generation-status=running]"),
-  ).toHaveCount(0);
-  expect(submitted).toHaveLength(0);
-  expect((await savedFile(page)).text).toBe("Existing manuscript");
-  await generateFromComposer(page, "draft");
-  await expect.poll(() => submitted.length).toBe(1);
-  await outlineTab(page);
-  release("# Replacement\n\nAutomatically saved");
-  await expect(page.locator(".agent-turn").last()).toContainText(
-    "Saved to manuscript.md",
-  );
-  await expect(outlineEditor(page)).toBeVisible();
-  expect((await savedFile(page)).text).toBe(
-    "# Replacement\n\nAutomatically saved",
-  );
-  await page
-    .getByRole("button", { name: "Open manuscript", exact: true })
-    .click();
-  await expect(editor(page)).toContainText("Automatically saved");
-});
-
-test("WWP-AC10: a live manuscript lock rejects automatic replacement and retains the generated result", async ({
-  page,
-}) => {
-  let release!: (text: string) => void;
-  const held = new Promise<string>((resolve) => {
-    release = resolve;
-  });
-  const submitted = await mockWriting(page, () => held);
-  await page.goto("/");
-  await preferences(page, "off");
-  await outlineTab(page);
-  await outlineEditor(page).fill("Outline for generation");
-  await manuscript(page);
-  await editor(page).fill("Original protected manuscript");
-  await save(page);
-  await expect(page.getByTestId("save-status")).toHaveText("Saved");
-  await generateFromComposer(page, "draft");
-  await expect.poll(() => submitted.length).toBe(1);
-  const before = await savedFile(page);
-  const response = await page.request.post(
-    `/api/v1/markdown-projects/${projectId(page)}/documents/manuscript/annotations`,
-    {
-      data: {
-        action: "lockBlocks",
-        revision: before.revision,
-        ranges: [{ start: 0, end: Buffer.byteLength(before.text) }],
-        locked: true,
-      },
-    },
-  );
-  expect(response.ok()).toBe(true);
-  release("# Retained locked draft\n\nGenerated replacement");
-  const preview = page.getByRole("region", {
-    name: "Draft preview",
-    exact: true,
-  });
-  await expect(preview).toContainText("Retained locked draft");
-  expect((await savedFile(page)).text).toBe(before.text);
-  const card = page.locator(".agent-turn").last();
-  await expect(card).not.toContainText("Saved to manuscript.md");
-  await card.getByText("Generated result", { exact: true }).click();
-  await expect(card.locator(".markdown-preview")).toContainText(
-    "Generated replacement",
-  );
 });
 
 test("WWP-AC11: footer stays at the right bottom of short and scrolling manuscripts without moving input", async ({
