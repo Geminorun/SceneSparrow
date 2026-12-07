@@ -620,7 +620,12 @@ mod tests {
             fs::read(dir.join("manuscript.md")).unwrap(),
             text.as_bytes()
         );
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        let mut files = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        files.sort();
+        assert_eq!(files, ["AGENTS.md", "manuscript.md", "project.json"]);
         assert_eq!(store.read(&p.project_id).unwrap(), p);
         assert!(store.read("../elsewhere").is_err());
         assert!(store.read(&p.project_id.to_uppercase()).is_err());
@@ -652,7 +657,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(store.read(&p.project_id).unwrap(), saved);
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
         fs::write(dir.join("project.json"), br#"{"format":"scenesparrow","formatVersion":2,"projectId":"x","manuscript":"../other"}"#).unwrap();
         assert!(store.read(&p.project_id).is_err());
         assert_eq!(fs::read(dir.join("manuscript.md")).unwrap(), b"new");
