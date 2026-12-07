@@ -1,5 +1,9 @@
 # Unified Agent writing and project skills
 
+The [direct-file Agent spec](direct-file-agent.md) supersedes the live Web
+conversation's injected context, scoped proposals and Apply controls. Historical
+sessions remain readable; independent non-chat authoring keeps its own routes.
+
 Status — AWR-T01 through AWR-T05 implemented.
 [Validation and evidence](../validation/agent-writing-review.md)
 

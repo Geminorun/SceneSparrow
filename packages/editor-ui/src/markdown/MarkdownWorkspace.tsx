@@ -15,7 +15,6 @@ import type {
   MarkdownAnnotations,
   MarkdownComment,
   MarkdownRange,
-  AgentProposal,
   AgentGeneration,
 } from "@scenesparrow/contracts";
 import {
@@ -39,7 +38,6 @@ import { WorkspaceRibbon } from "../workbench/WorkspaceRibbon";
 import { AgentConversation } from "../agent/AgentConversation";
 import { useAgentCatalog } from "../agent/catalog";
 import { AgentSettings } from "../agent/AgentSettings";
-import { proposalText, type AgentCapture } from "../agent/context";
 import { commentSpans } from "./editor-annotations";
 import { WorkspacePane, useAuxiliaryPane } from "../workbench/WorkspacePane";
 import { WorkspaceIcon } from "../ui/WorkspaceIcon";
@@ -258,6 +256,8 @@ export function MarkdownWorkspace({
   const [separateProject, setSeparateProject] = useState<string | null>(null);
   const [exchangeBusy, setExchangeBusy] = useState(false);
   const exchangeRunning = useRef(false);
+  const managedWriting = useRef(false);
+  const agentRunning = useRef(false);
   const [applying, setApplying] = useState(false);
   const applyingRef = useRef(false);
   const [settingsSection, setSettingsSection] =
@@ -590,6 +590,8 @@ export function MarkdownWorkspace({
   ): Promise<void> {
     const current = documentBufferFor(kind);
     if (!current) return Promise.resolve();
+    if (managedWriting.current)
+      return Promise.reject(new ApiError("AGENT_WORKSPACE_WRITE_ACTIVE"));
     if (current.pending) return current.pending;
     if (current.external || current.readError)
       return Promise.reject(new ApiError("MARKDOWN_CONFLICT"));
@@ -1111,6 +1113,7 @@ export function MarkdownWorkspace({
         !value ||
         value.text === value.project.text ||
         value.saving ||
+        managedWriting.current ||
         value.failed ||
         value.paused ||
         value.readError
@@ -1135,6 +1138,7 @@ export function MarkdownWorkspace({
           const value = documentBufferFor(kind);
           if (
             value &&
+            !managedWriting.current &&
             !value.failed &&
             !value.paused &&
             !value.readError &&
@@ -1333,34 +1337,6 @@ export function MarkdownWorkspace({
     }
     return capture();
   }
-  async function openGeneration(entry: AgentGeneration) {
-    if (generationSaved(entry)) {
-      setView("manuscript");
-      return;
-    }
-    const context = capture();
-    if (
-      context.revision !== entry.revision ||
-      (entry.kind === "draft" &&
-        (context.text !== buffer.current?.project.text ||
-          context.outline?.revision !== entry.outlineRevision))
-    )
-      throw new ApiError("MARKDOWN_DRAFT_CONFLICT");
-    if (
-      entry.kind === "outline" &&
-      context.outline?.text.trim() &&
-      context.outline.text !== entry.text &&
-      !window.confirm(t.markdownReplaceOutlineConfirm)
-    )
-      return;
-    const candidate = { capture: context, text: entry.text };
-    if (entry.kind === "outline") await useOutline(candidate);
-    else {
-      draftRef.current = candidate;
-      setDraft(candidate);
-      setView("draft");
-    }
-  }
   function generationSaved(entry: AgentGeneration) {
     const current = buffer.current;
     // shortcut: reload recognizes only the current saved text; persist outcomes if older save status is needed.
@@ -1371,206 +1347,79 @@ export function MarkdownWorkspace({
         (entry.status === "completed" && current.project.text === entry.text))
     );
   }
-  async function generateInConversation(
-    kind: "outline" | "draft",
-    brief: string,
-    conversation: () => Promise<string>,
-  ) {
-    const originView = view;
-    const context = await prepareWriting(kind);
-    if (
-      (kind === "outline"
-        ? context.outline?.text.trim()
-        : context.text.trim()) &&
-      !window.confirm(
-        kind === "outline"
-          ? t.markdownReplaceOutlineConfirm
-          : t.markdownReplaceManuscriptConfirm,
-      )
-    )
-      return false;
-    const conversationId = await conversation();
-    if (draftChanged({ capture: context, text: "" }))
-      throw new ApiError("MARKDOWN_DRAFT_CONFLICT");
-    const [settings, ready] = await Promise.all([
-      platformClient.readAiSettings(),
-      platformClient.resolveAiConfiguration(),
-    ]);
-    if (draftChanged({ capture: context, text: "" }))
-      throw new ApiError("MARKDOWN_DRAFT_CONFLICT");
-    const result = await platformClient.markdownProjects!.write(
-      context.projectId,
-      {
-        actionId: crypto.randomUUID(),
-        sessionId: settings.sessionId,
-        fingerprint: ready.configuration.fingerprint,
-        kind,
-        brief,
-        outline: context.outline?.text ?? "",
-        text: context.text,
-        revision: context.revision,
-        conversationId,
-        ...(kind === "draft"
-          ? { outlineRevision: context.outline!.revision! }
-          : {}),
-      },
-    );
-    const candidate = { capture: context, text: result.text };
-    if (buffer.current !== context.session) return true;
-    if (kind === "outline") await useOutline(candidate);
-    else {
-      draftRef.current = candidate;
-      setDraft(candidate);
-      if ((await useDraft(originView)) && buffer.current === context.session)
-        savedGenerations.current.add(result.actionId);
-    }
-    return true;
-  }
-  async function prepareAgent(
-    kind: MarkdownDocumentKind,
-    owner: Buffer | null,
-  ): Promise<AgentCapture> {
-    const current = documentBufferFor(kind);
-    if (!current || current !== owner)
-      throw new ApiError("AGENT_CONTEXT_INVALID");
-    const captured: AgentCapture = {
-      projectId: current.project.projectId,
-      kind,
-      session: current,
-      epoch: current.epoch,
-      text: current.text,
-      revision: current.project.revision,
-      selection: null,
-    };
-    const unchanged = () => {
+  async function prepareAgentWorkspace() {
+    const snapshots = (["manuscript", "outline"] as const).map((kind) => {
+      const owner = documentBufferFor(kind);
+      return { kind, owner, epoch: owner?.epoch, text: owner?.text };
+    });
+    const valid = () => {
       if (
-        documentBufferFor(kind) !== current ||
-        current.epoch !== captured.epoch ||
-        current.text !== captured.text
+        snapshots.some(({ owner }) => !owner) ||
+        switching.current ||
+        composition.composing
       )
         throw new ApiError("AGENT_CONTEXT_STALE");
+      for (const item of snapshots) {
+        const current = documentBufferFor(item.kind);
+        if (
+          current !== item.owner ||
+          current?.epoch !== item.epoch ||
+          current?.text !== item.text ||
+          current?.external ||
+          current?.readError ||
+          current?.paused
+        )
+          throw new ApiError("AGENT_CONTEXT_STALE");
+      }
     };
-    if (
-      current.text !== current.project.text ||
-      annotationsRef.current[kind].comments.some(
-        (comment) => comment.status === "open" && !comment.question,
-      )
-    ) {
-      if (current.pending) await current.pending;
-      unchanged();
-      await save(undefined, kind);
-      unchanged();
-      if (current.pending || current.text !== current.project.text)
-        throw new ApiError("AGENT_CONTEXT_STALE");
-      captured.revision = current.project.revision;
+    valid();
+    for (const { kind, owner } of snapshots) {
+      if (owner?.pending) {
+        await owner.pending;
+        valid();
+      }
+      if (owner && owner.text !== owner.project.text) {
+        await save(undefined, kind);
+        valid();
+      }
     }
-    return captured;
-  }
-  function validateAgent(capture: AgentCapture, code = "AGENT_PROPOSAL_STALE") {
-    const current = documentBufferFor(capture.kind);
+    valid();
+    const manuscript = documentBufferFor("manuscript");
     if (
-      current !== capture.session ||
-      current?.project.projectId !== capture.projectId ||
-      current.epoch !== capture.epoch ||
-      current.text !== capture.text ||
-      current.project.revision !== capture.revision ||
-      (capture.selection &&
-        (current.pending || current.project.text !== capture.text))
+      !manuscript ||
+      manuscript.pending ||
+      manuscript.text !== manuscript.project.text
     )
-      throw new ApiError(code);
-  }
-  async function applyAgent(
-    capture: AgentCapture,
-    proposal: AgentProposal,
-    sessionId: string,
-    turnId: string,
-    scopeId?: string,
-  ) {
-    let appliedResult:
-      import("@scenesparrow/contracts").AgentApplyResult | undefined;
-    const delivered = await composition.run(
-      `agent:apply:${proposal.id}`,
-      async () => {
-        const current = documentBufferFor(capture.kind);
-        if (proposal.batch) {
-          if (
-            current !== capture.session ||
-            current?.project.projectId !== capture.projectId ||
-            current.epoch !== capture.epoch ||
-            current.text !== capture.text ||
-            current.pending ||
-            current.text !== current.project.text
-          )
-            throw new ApiError("AGENT_CONTEXT_STALE");
-        } else validateAgent(capture);
-        if (!current) throw new ApiError("AGENT_CONTEXT_STALE");
-        const proposedText = proposal.batch
-          ? null
-          : proposalText(capture, proposal);
-        current.saving = true;
-        redraw();
-        const pending = platformClient
-          .agent!.apply(
-            capture.projectId,
-            sessionId,
-            turnId,
-            proposal.id,
-            scopeId,
-          )
-          .then(async (result) => {
-            appliedResult = result;
-            const saved = proposal.batch
-              ? await client.readDocument(capture.projectId, capture.kind)
-              : null;
-            if (
-              documentBufferFor(capture.kind) !== current ||
-              current.external ||
-              current.readError
-            )
-              return;
-            const text = saved?.text ?? proposedText!;
-            current.project = {
-              ...current.project,
-              text,
-              revision: saved?.revision ?? result.revision,
-            };
-            current.failed = false;
-            if (
-              current.epoch === capture.epoch &&
-              current.text === capture.text
-            ) {
-              current.text = text;
-              current.epoch++;
-              current.editorSession++;
-              current.paused = false;
-            } else {
-              current.paused = true;
-              current.pauseReason = "AGENT_NEWER_INPUT";
-              notice.report("AGENT_NEWER_INPUT");
-            }
-            void refreshAnnotations(capture.kind, capture.projectId).catch(
-              notice.report,
-            );
-          })
-          .finally(() => {
-            if (current.pending === pending) delete current.pending;
-            current.saving = false;
-            redraw();
-          });
-        current.pending = pending;
-        await pending;
-      },
-    );
-    if (delivered === false || !appliedResult)
       throw new ApiError("AGENT_CONTEXT_STALE");
-    return appliedResult;
+    const outline = documentBufferFor("outline");
+    if (outline?.pending || (outline && outline.text !== outline.project.text))
+      throw new ApiError("AGENT_CONTEXT_STALE");
+    const context = {
+      manuscriptRevision: manuscript.project.revision!,
+      outlineRevision: outline?.project.revision ?? null,
+    };
+    return {
+      context,
+      validate: () => {
+        valid();
+        if (
+          manuscript.project.revision !== context.manuscriptRevision ||
+          manuscript.pending ||
+          manuscript.text !== manuscript.project.text ||
+          (outline?.project.revision ?? null) !== context.outlineRevision ||
+          outline?.pending ||
+          (outline && outline.text !== outline.project.text)
+        )
+          throw new ApiError("AGENT_CONTEXT_STALE");
+      },
+    };
   }
   function same(captured: Buffer | null, epoch: number | undefined) {
     if (buffer.current !== captured || captured?.epoch !== epoch)
       throw new ApiError("MARKDOWN_SWITCH_PENDING");
   }
   async function open(text: () => Promise<string>) {
-    if (switching.current) return;
+    if (switching.current || agentRunning.current) return;
     switching.current = true;
     setBusy(true);
     try {
@@ -1915,14 +1764,17 @@ export function MarkdownWorkspace({
                 run: () => void downloadVideo(),
               }}
               create={{
-                disabled: loading || busy,
+                disabled: loading || busy || writingBusy,
                 run: () => void open(async () => ""),
               }}
               importFile={{
-                disabled: loading || busy || exchangeBusy,
+                disabled: loading || busy || exchangeBusy || writingBusy,
                 run: () => fileInput.current?.click(),
               }}
-              save={{ disabled: !activeBuffer || saving, run: runSave }}
+              save={{
+                disabled: !activeBuffer || saving || managedWriting.current,
+                run: runSave,
+              }}
               exportMarkdown={{ disabled: !activeBuffer, run: download }}
               exportProject={{
                 disabled: !current || exchangeBusy,
@@ -2093,115 +1945,10 @@ export function MarkdownWorkspace({
                               (c) => c.status === "open" && c.question,
                             ).length
                           }
-                          captureQuestions={(capture) =>
-                            annotationsRef.current[
-                              capture?.kind ?? activeKind()
-                            ].comments
-                              .filter((c) => c.status === "open" && c.question)
-                              .map((c) => structuredClone(c))
-                              .sort(
-                                (a, b) =>
-                                  (a.anchor.resolvedStart ?? Infinity) -
-                                  (b.anchor.resolvedStart ?? Infinity),
-                              )
-                          }
-                          refreshQuestions={async (capture, questions) => {
-                            validateAgent(capture, "AGENT_CONTEXT_STALE");
-                            const data = await client.annotations(
-                              capture.projectId,
-                              capture.kind,
-                            );
-                            validateAgent(capture, "AGENT_CONTEXT_STALE");
-                            const identity = (q: MarkdownComment) =>
-                              JSON.stringify([
-                                q.id,
-                                q.kind,
-                                q.text,
-                                q.question,
-                                q.anchor.sourceRevision,
-                                q.anchor.start,
-                                q.anchor.end,
-                                q.anchor.quote,
-                                q.anchor.fingerprint,
-                                q.anchor.structure,
-                                q.anchor.before,
-                                q.anchor.after,
-                              ]);
-                            return questions
-                              .flatMap((original) => {
-                                const live = data.comments.find(
-                                  (q) => q.id === original.id,
-                                );
-                                return live?.status === "open" &&
-                                  identity(live) === identity(original)
-                                  ? [live]
-                                  : [];
-                              })
-                              .sort(
-                                (a, b) =>
-                                  (a.anchor.resolvedStart ?? Infinity) -
-                                  (b.anchor.resolvedStart ?? Infinity),
-                              );
-                          }}
-                          settleQuestion={async (capture, question) => {
-                            validateAgent(capture, "AGENT_CONTEXT_STALE");
-                            const generation =
-                              annotationGeneration.current[capture.kind];
-                            const data = await client.annotate(
-                              capture.projectId,
-                              capture.kind,
-                              {
-                                action: "answerQuestion",
-                                revision: capture.revision!,
-                                question,
-                              },
-                            );
-                            if (
-                              documentBufferFor(capture.kind) ===
-                              capture.session
-                            ) {
-                              if (
-                                annotationGeneration.current[capture.kind] ===
-                                  generation &&
-                                documentBufferFor(capture.kind)?.project
-                                  .revision === capture.revision
-                              )
-                                annotated(capture.kind, data);
-                              else
-                                await refreshAnnotations(
-                                  capture.kind,
-                                  capture.projectId,
-                                );
-                            }
-                          }}
-                          prepareIntent={() => {
-                            const kind = activeKind();
-                            const owner = documentBufferFor(kind);
-                            return () => prepareAgent(kind, owner);
-                          }}
-                          validate={(capture) =>
-                            validateAgent(capture, "AGENT_CONTEXT_STALE")
-                          }
-                          apply={applyAgent}
-                          restoreCapture={(context) => {
-                            const owner = documentBufferFor(context.kind);
-                            if (
-                              !owner ||
-                              owner.project.projectId !== context.projectId ||
-                              (!context.batch &&
-                                owner.project.revision !== context.revision) ||
-                              owner.text !== owner.project.text
-                            )
-                              throw new ApiError("MARKDOWN_CONFLICT");
-                            return {
-                              projectId: context.projectId,
-                              kind: context.kind,
-                              session: owner,
-                              epoch: owner.epoch,
-                              text: owner.text,
-                              revision: context.revision,
-                              selection: context.selection,
-                            };
+                          prepareWorkspace={prepareAgentWorkspace}
+                          writerActive={(active) => {
+                            managedWriting.current = active;
+                            redraw();
                           }}
                           jump={(context, scope) => {
                             const owner = documentBufferFor(context.kind);
@@ -2263,10 +2010,11 @@ export function MarkdownWorkspace({
                                 .scrollIntoView()
                                 .run();
                           }}
-                          generate={generateInConversation}
                           draftAction={draftAction}
-                          generationBusy={setWritingBusy}
-                          openGeneration={openGeneration}
+                          generationBusy={(active) => {
+                            agentRunning.current = active;
+                            setWritingBusy(active);
+                          }}
                           generationSaved={generationSaved}
                         />
                       </section>
@@ -2333,7 +2081,7 @@ export function MarkdownWorkspace({
                     </div>
                   </div>
                   {writingBusy && (
-                    <span role="status">{t.markdownWritingProgress}</span>
+                    <span role="status">{t.agentWorkspaceWorking}</span>
                   )}
                   {view === "outline" && outlineText.trim() && (
                     <button

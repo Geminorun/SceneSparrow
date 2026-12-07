@@ -239,8 +239,13 @@ Both images seed its mount directory as mode 0700, uid/gid 1000 through Docker
 volume copy-up. It carries no manuscripts or vault files and is not a backup
 source. On restart each owner probes its socket, removes only a stale owned Unix
 socket, and refuses to replace live sockets or ordinary files. The runner has no
-network, uses a read-only root and bounded noexec scratch, drops all capabilities,
-and receives no other volume or application secret. See the
+network, uses a read-only root and bounded noexec scratch, and drops all capabilities.
+It also mounts `scenesparrow-project` at `/data/project` so native workspace file
+tools can open the same project directory as Web. Its allowlist exposes only the
+selected project's manuscript, outline, identity, locks, comments and guidance;
+only the two Markdown files become writable for one explicitly confirmed turn.
+Private conversation metadata, sibling projects, vault files, operator credentials
+and application secrets remain outside native tool access. See the
 [runner guide](deepseek-writing-runner.md) for effective profile restrictions.
 
 In Settings → Agent, a fresh configured Web installation selects DeepSeek.
@@ -260,6 +265,20 @@ selects a Harness writing model. Manage their services and defaults under
 **Settings → Agent → Advanced: direct API compatibility**. An unavailable saved
 model remains visible and requires an explicit supported selection. Official
 Harness failures never fall back to the direct API or retry paid work automatically.
+
+The default Agent pane now starts workspace conversations. Ordinary requests and
+Outline/Draft shortcuts ask for a plan with read-only file access. After an Agent
+describes the edit, type `I confirm the plan` (Chinese: `按这个改`, `就按这个改`,
+`确认修改` or `我确认此计划`) to authorize that turn. Changed document revisions
+require a fresh plan. There is no proposal/Apply step and retry never grants file
+writes. Keep the core and runner on compatible workspace-protocol images; an old
+or unsupported runner reports unavailable rather than falling back to text edits.
+Browser saves are fenced while the managed writer runs. An unconfirmed stop keeps
+a private conversation runtime lease for 150 seconds from dispatch, across backend
+restart; never remove it while a native writer may still be alive. Existing
+non-conversation authoring, model tests and video consumers keep their separate
+runtime paths. Historical Agent sessions and request captures remain readable;
+new workspace chat does not offer legacy request capture.
 
 ## Persistent state, backups and recovery
 

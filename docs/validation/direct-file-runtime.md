@@ -51,7 +51,7 @@ as progress.
   warnings denied, Rust formatting, touched-file Prettier, Compose configuration
   validation, probe syntax and `git diff --check` passed.
 
-## Native/container evidence still pending
+## Native/container evidence
 
 `check-deepseek-isolation.mjs` now exercises the actual pinned Harness against a
 synthetic Messages provider: read-only planning, native read/edit/write calls,
@@ -64,8 +64,13 @@ failed copying the installed layer for the subsequent VFS build step:
 `no space left on device`. Only that task's failed 1.023 GB BuildKit cache record
 was removed; unrelated images, caches, volumes and artifacts were preserved.
 The Dockerfile now creates the socket directory in the existing install step
-to avoid that extra VFS copy. Native execution was not run locally and must pass
-the required hosted image verification before claiming DFA-AC04–05 acceptance.
-No hosted inference or credentials were used. The existing 2 MiB relay request,
+to avoid that extra VFS copy. Native execution was not run locally. Root subsequently verified
+[build-only run 47747825652](https://github.com/Geminorun/SceneSparrow/actions/runs/47747825652)
+on commit `e462ca0`: the real pinned DeepSeek native probe passed with 26 synthetic
+Messages requests, including `DFA_PLAN`, `DFA_EDIT`, `DFA_DENY` and `DFA_CANCEL`.
+Both release images, Compose smoke, full browser and integration checks passed;
+publish and deployment were skipped. This establishes the Stage 2 controlled
+native/container cases, without hosted-provider inference or real credentials.
+The final conversation candidate still requires its own `release-verify`. The existing 2 MiB relay request,
 8 MiB connection output and 125-second runner budgets remain in force; bounded
 reads do not establish maximum-document native context capacity.

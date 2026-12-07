@@ -50,6 +50,19 @@ fn outline_base<'de, D: serde::Deserializer<'de>>(
 ) -> std::result::Result<Option<Option<String>>, D::Error> {
     Option::<String>::deserialize(deserializer).map(Some)
 }
+pub(super) const WORKSPACE_LEASE: &str = ".workspace-writer.json";
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WorkspaceLease {
+    pub owner: String,
+    pub deadline_ms: u64,
+}
+pub(super) fn workspace_now() -> Result<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|time| time.as_millis() as u64)
+        .map_err(|_| "MARKDOWN_STORAGE_UNAVAILABLE")
+}
 pub struct MarkdownProjects {
     root: PathBuf,
     pub(super) research_search: Option<String>,
@@ -115,6 +128,34 @@ impl MarkdownProjects {
             #[cfg(test)]
             fail_before_commit: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+    pub(super) fn workspace_lease(&self, id: &str) -> Result<Option<WorkspaceLease>> {
+        let directory = self.validated_directory(id)?.join("conversations");
+        if !io(directory.try_exists())? {
+            return Ok(None);
+        }
+        regular(&directory, true)?;
+        let path = directory.join(WORKSPACE_LEASE);
+        if !io(path.try_exists())? {
+            return Ok(None);
+        }
+        serde_json::from_slice(&read(&path, 1024)?)
+            .map(Some)
+            .map_err(|_| "MARKDOWN_STORAGE_UNAVAILABLE")
+    }
+    // All callers hold the writer guard; the private lease survives backend restart.
+    pub(super) fn ensure_no_managed_writer(&self, id: &str) -> Result<()> {
+        if let Some(lease) = self.workspace_lease(id)? {
+            if lease.deadline_ms > workspace_now()? {
+                return Err("AGENT_WORKSPACE_WRITE_ACTIVE");
+            }
+            io(fs::remove_file(
+                self.validated_directory(id)?
+                    .join("conversations")
+                    .join(WORKSPACE_LEASE),
+            ))?;
+        }
+        Ok(())
     }
     fn directory(&self, id: &str) -> Result<PathBuf> {
         if Uuid::parse_str(id).ok().map(|v| v.to_string()).as_deref() != Some(id) {
@@ -555,6 +596,7 @@ impl MarkdownProjects {
         text: String,
         outline_revision: Option<&str>,
     ) -> Result<MarkdownDocument> {
+        self.ensure_no_managed_writer(id)?;
         let limit = match kind {
             MarkdownDocumentKind::Manuscript => MAX_TEXT_BYTES,
             MarkdownDocumentKind::Outline => MAX_OUTLINE_BYTES,

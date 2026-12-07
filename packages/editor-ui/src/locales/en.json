@@ -716,7 +716,7 @@
   "agentDiscarded": "Discarded",
   "agentRetryFresh": "Retry",
   "agentSelectionContext": "Selected text",
-  "agentDocumentContext": "Displayed document",
+  "agentDocumentContext": "Project files",
   "agentStatus_running": "Working…",
   "agentStatus_completed": "Completed",
   "agentStatus_failed": "Failed",
@@ -751,7 +751,7 @@
   "AGENT_CAPABILITY_DENIED": "The writing runtime requested an unsupported tool. No edit was applied.",
   "AGENT_RUNTIME_FAILED": "The writing runtime could not complete this turn. Check its connection and try again.",
   "AGENT_CONTEXT_LIMIT": "The attached text or conversation is too large. Select a shorter passage or start a new conversation.",
-  "agentWorking": "Working on the attached selection…",
+  "agentWorking": "Working with project files…",
   "AGENT_INTERRUPTED": "The writing runtime disconnected. Check the connection, then explicitly retry.",
   "AGENT_MODEL_UNAVAILABLE": "This Agent model is unavailable. Check the connection and select an available model.",
   "AGENT_BUSY": "The Agent is busy. Wait for the current operation, then try again.",
@@ -896,5 +896,14 @@
   "markdownBrowserDraft": "Browser draft",
   "markdownPreviousSaved": "Previous saved text",
   "markdownSavedFile": "Saved file",
-  "markdownUseSavedFile": "Use saved file"
+  "markdownUseSavedFile": "Use saved file",
+  "agentOutlinePlan": "Propose a plan to create or update outline.md. Describe the intended changes and wait for my confirmation before writing.",
+  "agentDraftPlan": "Propose a plan to write the manuscript from the saved outline. Describe the intended changes to manuscript.md and wait for my confirmation before writing.",
+  "agentConfirmationHelp": "Discuss changes first. Type “I confirm the plan” to authorize the latest plan for one turn.",
+  "agentLegacyReadOnly": "Saved history is read-only. Start a new conversation to work with project files.",
+  "AGENT_CONFIRMATION_INVALID": "The confirmation no longer matches the latest plan and saved files. Ask for a fresh plan.",
+  "AGENT_WORKSPACE_WRITE_ACTIVE": "The Agent still has write access. Saving will resume after it stops.",
+  "AGENT_WORKSPACE_UNAVAILABLE": "This Agent does not support project-file conversations. Choose a supported Agent.",
+  "AGENT_WORKSPACE_STOP_UNCONFIRMED": "The Agent stop could not be confirmed. File saves remain paused until its write access expires.",
+  "agentWorkspaceWorking": "Agent working… You can keep writing."
 }

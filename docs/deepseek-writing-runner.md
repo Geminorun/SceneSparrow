@@ -1,8 +1,11 @@
 # Isolated DeepSeek writing runner
 
 The Linux Web release starts the official `dsh` CLI in a dedicated container.
-It is the default Agent for new Web configurations. SceneSparrow owns all
-document writes. The [Web deployment guide](web-deployment.md) covers the
+It is the default Agent for new Web configurations. The workspace conversation
+uses native file tools on the authorized project directory. Only an explicitly
+confirmed turn can write `manuscript.md` and `outline.md`; ordinary discussion
+and planning are read-only. Other text-only authoring consumers retain their
+application-owned writes. The [Web deployment guide](web-deployment.md) covers the
 paired images and operator settings. Hosted inference remains a release gate.
 
 ## Start a standalone development runner
@@ -33,8 +36,12 @@ verify the processes have stopped before removing stale sockets and restarting.
 
 The native container has a read-only root, no capabilities, no new privileges,
 no network interfaces except loopback, a 128 MiB scratch tmpfs, a 768 MiB memory
-limit, 128 PIDs and two CPUs. Its only host mount is this private socket directory.
-It receives no application/user directories, Docker socket, vault, master key,
+limit, 128 PIDs and two CPUs. The release also mounts the shared project volume
+at `/data/project`, in addition to the private socket directory. Native tools
+allow only six named text files in the authorized project and exclude private
+conversation metadata and sibling projects; only the two Markdown files can be
+written with a per-turn grant. Standalone launchers that need workspace access
+must use the same trusted project mount. It receives no Docker socket, vault, master key,
 operator credential or inherited application environment. Runtime storage and
 credentials disappear when the connection or container ends.
 

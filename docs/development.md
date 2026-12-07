@@ -499,9 +499,15 @@ interactive writing checks live in the file-store unit tests and
 backup recovery are covered by the release smoke script.
 [Production Web runbook](web-deployment.md)
 
-The external writing Agent uses an optional isolated Codex App Server. The
-standard test suite uses a protocol fixture. For native testing, follow the
-[runner guide](codex-writing-runner.md).
+The default Web Agent pane uses project-file conversations through the bundled
+DeepSeek workspace runtime. Questions and plans are read-only; a typed confirmation
+of the latest plan grants native writes for one turn after both editor buffers
+save. The browser displays changed files through its regular reader. Historical
+proposal sessions remain readable, but public snapshot dispatch and Agent Apply
+are disabled. The standard test suite uses controlled workspace fixtures; native
+validation is separate. See the [DeepSeek runner guide](deepseek-writing-runner.md)
+and [direct-file spec](specs/direct-file-agent.md). Codex remains available to
+legacy non-chat consumers; its workspace editing is unavailable until verified.
 
 The file-backed Web workspace also exposes the bounded Remotion video project
 fixture. Run `pnpm render:prepare` and configure an installed rendering browser

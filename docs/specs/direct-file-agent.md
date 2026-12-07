@@ -1,7 +1,8 @@
 # Direct file editing by writing Agents
 
-Status — proposed for review. The first delivery surface is the file-backed Web
-workbench. This spec supersedes the live writing conversation's scoped proposal
+Status — implemented in source for the file-backed Web workbench. Native/container
+acceptance remains subject to the [runtime evidence](../validation/direct-file-runtime.md)
+and [conversation evidence](../validation/direct-file-conversation.md). This spec supersedes the live writing conversation's scoped proposal
 and Apply flow when the direct-file runtime ships. The
 [Markdown project format](markdown-outline-review.md#project-files-and-save-boundaries)
 is the starting point.

@@ -2,6 +2,10 @@
 
 Status — approved and implemented in the default Web workspace.
 
+The [direct-file Agent spec](direct-file-agent.md) supersedes the live Agent pane's
+proposal and Apply behavior: confirmed turns use native tools in the same project
+directory. ZIP exchange and unrelated non-chat authoring remain separate.
+
 The [Markdown outline and shared document review follow-up](markdown-outline-review.md)
 extends the file format, AI actions, and external handoff described below.
 

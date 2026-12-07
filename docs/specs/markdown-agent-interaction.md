@@ -1,5 +1,9 @@
 # Markdown block controls and Agent review
 
+The [direct-file Agent spec](direct-file-agent.md) supersedes the live Web
+conversation's injected context, scoped proposals and Apply controls. Historical
+sessions remain readable; independent non-chat authoring keeps its own routes.
+
 This follow-up to [Unified Agent writing](agent-writing-review.md) delivers
 three stages in one PR against `release/1.0.0`. The file-backed Web workbench
 is the acceptance surface. The shared visual editor serves both `manuscript.md`

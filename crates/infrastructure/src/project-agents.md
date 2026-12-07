@@ -10,7 +10,9 @@ a question requests an answer, and an editorial comment supplies guidance. Do no
 resolve, delete or move their records yourself.
 
 Discuss the intended files, passages and edits in conversation. Wait for explicit
-human confirmation before editing either Markdown file. Questions and planning
+human confirmation before editing either Markdown file. A confirmation applies only
+to the change described in the immediately preceding Agent reply. If that reply
+did not describe an edit plan, ask for clarification and leave both files untouched. Questions and planning
 turns do not authorize writes. Keep one-off requests and approvals in conversation;
 do not create task, plan or approval-log files. Use your normal filesystem tools.
 
