@@ -79,3 +79,7 @@ and migration of the existing writing actions.
 The [unified Agent writing and project skills](agent-writing-review.md) spec
 covers shared Markdown editing, durable conversations, batch comment revision,
 read-only research, and Remotion project skills in five delivery phases.
+
+The [direct file editing by writing Agents](direct-file-agent.md) proposal
+specifies a shared project directory for standalone and managed Agents, plus
+Web synchronization and conflict recovery for direct Markdown edits.
