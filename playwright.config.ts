@@ -5,6 +5,7 @@ export default defineConfig({
   testDir: "tests/e2e",
   testIgnore: [
     "markdown-file-project.spec.ts",
+    "direct-file-sync.spec.ts",
     "external-agent.spec.ts",
     "agent-conversations.spec.ts",
     "video-project.spec.ts",

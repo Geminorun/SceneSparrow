@@ -889,5 +889,12 @@
   "agentQuestion": "问题",
   "agentSaveQuestion": "保存问题",
   "agentPendingQuestions": "{count} 个待回答问题",
-  "agentReviseNotes": "请根据文档中待处理的修改批注修改文档。"
+  "agentReviseNotes": "请根据文档中待处理的修改批注修改文档。",
+  "markdownExternalConflict": "已保存文件发生变化。自动保存已暂停；请保留浏览器草稿并与已保存文件核对。",
+  "markdownExternalReadFailed": "无法读取已保存文件。上次可读文本和浏览器输入已保留；文件恢复可读前暂停保存。",
+  "markdownExternalRecovery": "恢复外部文件更改",
+  "markdownBrowserDraft": "浏览器草稿",
+  "markdownPreviousSaved": "上次保存的文本",
+  "markdownSavedFile": "已保存文件",
+  "markdownUseSavedFile": "使用已保存文件"
 }

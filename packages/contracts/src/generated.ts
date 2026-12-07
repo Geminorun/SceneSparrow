@@ -152,6 +152,7 @@ export type VideoDecision = { requestId: string; decision: "apply" | "discard"; 
 export type VideoRender = { revision: string; };
 export type AgentRequestPayload = { engineId: string; modelId: string; instructions: string; text: string; };
 export type AgentRequestDetails = { projectId: string; sessionId: string; turnId: string; status: AgentTurnStatus; request: AgentRequestPayload | null; engineId?: string; modelId?: string; };
+export type MarkdownDocumentRevision = { kind: MarkdownDocumentKind; revision: string | null; error: string | null; };
 export type AiCategory = "text" | "audio" | "video";
 export type AiCapability = "text.generate" | "audio.synthesize" | "video.generate";
 export type AiEvidence = { state: "supported" | "unsupported" | "unknown"; source: "unknown" | "user" | "provider" | "test"; scope: string; observedAt: string | null; };

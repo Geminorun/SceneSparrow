@@ -2880,6 +2880,16 @@ pub struct AgentRequestDetails {
     pub model_id: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MarkdownDocumentRevision {
+    #[serde(rename = "kind")]
+    pub kind: MarkdownDocumentKind,
+    #[serde(rename = "revision", deserialize_with = "required_nullable")]
+    pub revision: Option<String>,
+    #[serde(rename = "error", deserialize_with = "required_nullable")]
+    pub error: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AiCategory {
     #[serde(rename = "text")]
     Text,

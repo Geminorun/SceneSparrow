@@ -13,6 +13,7 @@ import type {
   AgentEvent,
   MarkdownProject,
   MarkdownDocument,
+  MarkdownDocumentRevision,
   MarkdownAnnotations,
   MarkdownAnnotationAction,
   MarkdownScopedAction,
@@ -174,6 +175,7 @@ export interface PlatformClient {
       kind: MarkdownDocumentKind,
       action: MarkdownScopedApply,
     ): Promise<MarkdownDocument>;
+    revisions(id: string): Promise<MarkdownDocumentRevision[]>;
     readDocument(
       id: string,
       kind: MarkdownDocumentKind,

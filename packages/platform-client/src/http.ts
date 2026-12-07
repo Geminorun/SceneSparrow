@@ -240,6 +240,8 @@ export function createHttpClient(baseUrl = "/api"): PlatformClient {
           `/v1/markdown-projects/${encodeURIComponent(id)}/documents/${kind}/scoped/apply`,
           body,
         ),
+      revisions: (id) =>
+        request(`/v1/markdown-projects/${encodeURIComponent(id)}/revisions`),
       readDocument: (id, kind) =>
         request(
           `/v1/markdown-projects/${encodeURIComponent(id)}/documents/${kind}`,

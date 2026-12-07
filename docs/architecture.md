@@ -224,3 +224,12 @@ a writing-only profile. The Linux Web release pairs the two images and shares
 one private socket volume with the runner. The Web supervisor owns the fixed
 DeepSeek Messages relay. Web readiness is independent of runner connectivity.
 The native adapter uses the existing vault and document write boundary.
+
+The file-backed Web workbench checks the open project's two content revisions in
+one authenticated request every two seconds while visible, and on focus or
+reconnect. Only changed documents and their annotations are read again. Dirty,
+pending-save or composing buffers retain their text in a recovery comparison and
+pause saving. Invalid or unexpectedly missing files preserve the last readable
+buffer. External lock violations retain pre-edit recovery text and report
+unresolved anchors; they never roll the file back. New and reopened writable
+projects receive default `AGENTS.md` guidance only when that path is absent.

@@ -889,5 +889,12 @@
   "agentQuestion": "Question",
   "agentSaveQuestion": "Save question",
   "agentPendingQuestions": "{count} pending questions",
-  "agentReviseNotes": "Revise the document according to its pending revision notes."
+  "agentReviseNotes": "Revise the document according to its pending revision notes.",
+  "markdownExternalConflict": "The saved file changed. Autosave is paused; recover your browser draft and reconcile with the saved file.",
+  "markdownExternalReadFailed": "The saved file could not be read. Your last readable text and browser input are retained; saving is paused until the file is readable.",
+  "markdownExternalRecovery": "Recover external file changes",
+  "markdownBrowserDraft": "Browser draft",
+  "markdownPreviousSaved": "Previous saved text",
+  "markdownSavedFile": "Saved file",
+  "markdownUseSavedFile": "Use saved file"
 }

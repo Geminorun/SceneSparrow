@@ -105,6 +105,7 @@ fn router_with_state(
         .route("/v1/markdown-projects", post(create))
         .route("/v1/markdown-projects/{id}", get(read).post(save))
         .route("/v1/markdown-projects/{id}/writing", post(writing))
+        .route("/v1/markdown-projects/{id}/revisions", get(revisions))
         .route(
             "/v1/markdown-projects/{id}/documents/{kind}",
             get(read_document).post(save_document),
@@ -175,6 +176,9 @@ async fn create(
 }
 async fn read(State(state): State<FileState>, Path(id): Path<String>) -> Response {
     execute(state, move |store| store.read(&id)).await
+}
+async fn revisions(State(state): State<FileState>, Path(id): Path<String>) -> Response {
+    execute(state, move |store| store.document_revisions(&id)).await
 }
 async fn save(
     State(state): State<FileState>,

@@ -79,9 +79,17 @@ type Buffer = {
   text: string;
   epoch: number;
   saving?: boolean;
+  savingText?: string;
   failed?: boolean;
   paused?: boolean;
-  pauseReason?: "AGENT_NEWER_INPUT";
+  pauseReason?: "AGENT_NEWER_INPUT" | "markdownExternalConflict";
+  external?: {
+    disk: MarkdownDocument;
+    browser: string;
+    previous: string;
+    annotations?: MarkdownAnnotations;
+  };
+  readError?: string;
   pending?: Promise<void>;
   editedAt: number;
   editorSession: number;
@@ -368,6 +376,214 @@ export function MarkdownWorkspace({
   function activeKind(): MarkdownDocumentKind {
     return view === "outline" ? "outline" : "manuscript";
   }
+  const restoreReading = useRef<
+    Partial<
+      Record<
+        MarkdownDocumentKind,
+        {
+          from: number;
+          to: number;
+          focused: boolean;
+          scrollTop: number;
+        }
+      >
+    >
+  >({});
+  function replaceFromDisk(
+    kind: MarkdownDocumentKind,
+    current: Buffer,
+    disk: MarkdownDocument,
+  ) {
+    const surface = (kind === "outline" ? outlineEditor : editor).current;
+    if (surface)
+      restoreReading.current[kind] = {
+        from: surface.state.selection.from,
+        to: surface.state.selection.to,
+        focused: surface.view.hasFocus(),
+        scrollTop: document.querySelector(".manuscript-main")?.scrollTop ?? 0,
+      };
+    current.project = disk;
+    current.text = disk.text;
+    current.epoch++;
+    current.editorSession++;
+    setSelections((value) => ({ ...value, [kind]: null }));
+    redraw();
+  }
+  function editorReady(kind: MarkdownDocumentKind, value: Editor | null) {
+    (kind === "outline" ? outlineEditor : editor).current = value;
+    const reading = restoreReading.current[kind];
+    if (!value || !reading) return;
+    delete restoreReading.current[kind];
+    const end = value.state.doc.content.size;
+    value.commands.setTextSelection({
+      from: Math.min(reading.from, end),
+      to: Math.min(reading.to, end),
+    });
+    if (reading.focused) value.view.dom.focus({ preventScroll: true });
+    requestAnimationFrame(() => {
+      const scroll = document.querySelector(".manuscript-main");
+      if (scroll) scroll.scrollTop = reading.scrollTop;
+    });
+  }
+  useEffect(() => {
+    let active = true;
+    let checking = false;
+    let timer: ReturnType<typeof setTimeout>;
+    async function check() {
+      if (!active || checking || document.hidden || !client.revisions) return;
+      const owner = buffer.current;
+      if (!owner || switching.current) return;
+      checking = true;
+      try {
+        const revisions = await client.revisions(owner.project.projectId);
+        for (const entry of revisions) {
+          if (!active || buffer.current !== owner) return;
+          const current = documentBufferFor(entry.kind);
+          if (!current) continue;
+          const expected = current.project.revision;
+          const observed = current.external?.disk.revision ?? expected;
+          const error =
+            entry.error ??
+            (entry.revision === null && expected !== null
+              ? "markdownExternalMissing"
+              : null);
+          if (error) {
+            if (current.readError !== error) {
+              current.readError = error;
+              redraw();
+            }
+            continue;
+          }
+          if (current.readError) {
+            delete current.readError;
+            redraw();
+          }
+          if (entry.revision === observed) continue;
+          const disk = await client.readDocument(
+            owner.project.projectId,
+            entry.kind,
+          );
+          if (
+            !active ||
+            documentBufferFor(entry.kind) !== current ||
+            buffer.current !== owner
+          )
+            return;
+          if (current.project.revision !== expected) continue;
+          if (disk.revision === current.project.revision && !current.external)
+            continue;
+          if (disk.revision === null && current.project.revision !== null) {
+            current.readError = "markdownExternalMissing";
+            redraw();
+            continue;
+          }
+          if (current.pending && disk.text === current.savingText) continue;
+          const protectedChange = !protectsSource(
+            current.project.text,
+            disk.text,
+            annotationsRef.current[entry.kind],
+          );
+          if (
+            current.external ||
+            current.text !== current.project.text ||
+            current.pending ||
+            current.saving ||
+            current.paused ||
+            composition.composing ||
+            protectedChange
+          ) {
+            const conflict = current.external ?? {
+              disk,
+              browser: current.text,
+              previous: current.project.text,
+            };
+            conflict.disk = disk;
+            current.external = conflict;
+            current.paused = true;
+            current.pauseReason = "markdownExternalConflict";
+            // Clean lock violations display disk while retaining the previous text for recovery.
+            if (
+              protectedChange &&
+              current.text === current.project.text &&
+              !current.pending &&
+              !composition.composing
+            )
+              replaceFromDisk(entry.kind, current, disk);
+            redraw();
+          } else replaceFromDisk(entry.kind, current, disk);
+          if (current.external) {
+            const conflict = current.external;
+            const data = await client.annotations(
+              owner.project.projectId,
+              entry.kind,
+            );
+            if (
+              !active ||
+              documentBufferFor(entry.kind) !== current ||
+              current.external !== conflict
+            )
+              return;
+            conflict.annotations = data;
+            redraw();
+          }
+          if (!current.external || current.text === disk.text)
+            void refreshAnnotations(entry.kind, owner.project.projectId).catch(
+              notice.report,
+            );
+        }
+      } catch (failure) {
+        // A failed background read cannot authorize replacing or saving any buffer.
+        if (active && buffer.current === owner) {
+          for (const current of [buffer.current, outlineBuffer.current])
+            if (current) current.readError = "markdownExternalReadFailed";
+          redraw();
+        }
+      } finally {
+        checking = false;
+      }
+    }
+    function schedule() {
+      if (!active || checking) return;
+      clearTimeout(timer);
+      void check().finally(() => {
+        if (active) timer = setTimeout(schedule, 2000);
+      });
+    }
+    schedule();
+    window.addEventListener("focus", schedule);
+    window.addEventListener("online", schedule);
+    document.addEventListener("visibilitychange", schedule);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      window.removeEventListener("focus", schedule);
+      window.removeEventListener("online", schedule);
+      document.removeEventListener("visibilitychange", schedule);
+    };
+  }, [client]);
+  async function useSavedFile(kind: MarkdownDocumentKind) {
+    const current = documentBufferFor(kind);
+    if (!current?.external || current.pending || composition.composing) return;
+    const epoch = current.epoch;
+    const conflict = current.external;
+    const disk = await client.readDocument(current.project.projectId, kind);
+    if (current.epoch !== epoch || current.external !== conflict) return;
+    if (
+      documentBufferFor(kind) !== current ||
+      current.pending ||
+      composition.composing
+    )
+      return;
+    if (disk.revision === null && current.project.revision !== null)
+      throw new ApiError("MARKDOWN_STORAGE_UNAVAILABLE");
+    delete current.external;
+    delete current.readError;
+    current.paused = false;
+    current.failed = false;
+    delete current.pauseReason;
+    replaceFromDisk(kind, current, disk);
+    await refreshAnnotations(kind, disk.projectId);
+  }
   function save(
     adoption?: { text: string; outlineRevision?: string },
     kind: MarkdownDocumentKind = "manuscript",
@@ -375,6 +591,8 @@ export function MarkdownWorkspace({
     const current = documentBufferFor(kind);
     if (!current) return Promise.resolve();
     if (current.pending) return current.pending;
+    if (current.external || current.readError)
+      return Promise.reject(new ApiError("MARKDOWN_CONFLICT"));
     if (
       !adoption &&
       current.text === current.project.text &&
@@ -384,6 +602,7 @@ export function MarkdownWorkspace({
     const { project, epoch } = current;
     const text = adoption?.text ?? current.text;
     current.saving = true;
+    current.savingText = text;
     redraw();
     const request =
       kind === "manuscript"
@@ -402,7 +621,11 @@ export function MarkdownWorkspace({
           });
     const promise = request
       .then((saved) => {
-        if (documentBufferFor(kind) === current) {
+        if (
+          documentBufferFor(kind) === current &&
+          !current.external &&
+          !current.readError
+        ) {
           current.project = saved;
           const retainedNewerInput = !!adoption && current.epoch !== epoch;
           if (adoption) {
@@ -426,11 +649,19 @@ export function MarkdownWorkspace({
       })
       .catch((failure) => {
         current.failed = true;
+        if (
+          failure instanceof ApiError &&
+          failure.code === "MARKDOWN_CONFLICT"
+        ) {
+          current.paused = true;
+          current.pauseReason = "markdownExternalConflict";
+        }
         throw failure;
       })
       .finally(() => {
         if (current.pending === promise) delete current.pending;
         current.saving = false;
+        delete current.savingText;
         redraw();
       });
     current.pending = promise;
@@ -881,7 +1112,8 @@ export function MarkdownWorkspace({
         value.text === value.project.text ||
         value.saving ||
         value.failed ||
-        value.paused
+        value.paused ||
+        value.readError
       )
         return [];
       return [
@@ -905,6 +1137,7 @@ export function MarkdownWorkspace({
             value &&
             !value.failed &&
             !value.paused &&
+            !value.readError &&
             value.text !== value.project.text
           )
             runDocumentSave(kind);
@@ -940,6 +1173,7 @@ export function MarkdownWorkspace({
       return;
     }
     current.text = value;
+    if (current.external) current.external.browser = value;
     current.epoch++;
     current.editedAt = Date.now();
     redraw();
@@ -1288,7 +1522,12 @@ export function MarkdownWorkspace({
             const saved = proposal.batch
               ? await client.readDocument(capture.projectId, capture.kind)
               : null;
-            if (documentBufferFor(capture.kind) !== current) return;
+            if (
+              documentBufferFor(capture.kind) !== current ||
+              current.external ||
+              current.readError
+            )
+              return;
             const text = saved?.text ?? proposedText!;
             current.project = {
               ...current.project,
@@ -2227,6 +2466,86 @@ export function MarkdownWorkspace({
                     }
                   </p>
                 )}
+                {activeBuffer?.readError && (
+                  <p role="alert" className="markdown-conflict">
+                    {t.markdownExternalReadFailed}
+                  </p>
+                )}
+                {activeBuffer?.external && (
+                  <details className="markdown-external-recovery" open>
+                    <summary>{t.markdownExternalRecovery}</summary>
+                    <label>
+                      {t.markdownBrowserDraft}
+                      <textarea
+                        aria-label={t.markdownBrowserDraft}
+                        readOnly
+                        value={activeBuffer.external.browser}
+                      />
+                    </label>
+                    {activeBuffer.external.previous !==
+                      activeBuffer.external.browser && (
+                      <label>
+                        {t.markdownPreviousSaved}
+                        <textarea
+                          aria-label={t.markdownPreviousSaved}
+                          readOnly
+                          value={activeBuffer.external.previous}
+                        />
+                      </label>
+                    )}
+                    {activeBuffer.external.annotations?.locks.some((lock) =>
+                      lock.anchors.some(
+                        (anchor) => anchor.resolvedStart === null,
+                      ),
+                    ) && <p role="alert">{t.MARKDOWN_LOCK_CONFLICT}</p>}
+                    {activeBuffer.external.annotations?.comments
+                      .filter(
+                        (comment) => comment.anchor.resolvedStart === null,
+                      )
+                      .map((comment) => (
+                        <blockquote key={comment.id}>
+                          {comment.anchor.quote}
+                          <p>{comment.text}</p>
+                        </blockquote>
+                      ))}
+                    <label>
+                      {t.markdownSavedFile}
+                      <textarea
+                        aria-label={t.markdownSavedFile}
+                        readOnly
+                        value={activeBuffer.external.disk.text}
+                      />
+                    </label>
+                    <button
+                      disabled={!!activeBuffer.pending}
+                      onClick={() => {
+                        const kind = activeKind();
+                        const owner = documentBufferFor(kind);
+                        const epoch = owner?.epoch;
+                        const conflict = owner?.external;
+                        void composition
+                          .run(
+                            "external-recovery",
+                            () => useSavedFile(kind),
+                            () =>
+                              documentBufferFor(kind) === owner &&
+                              owner?.epoch === epoch &&
+                              owner?.external === conflict,
+                          )
+                          .catch(notice.report);
+                      }}
+                    >
+                      {t.markdownUseSavedFile}
+                    </button>
+                  </details>
+                )}
+                {annotations[activeKind()].locks.some((lock) =>
+                  lock.anchors.some((anchor) => anchor.resolvedStart === null),
+                ) && (
+                  <p role="alert" className="markdown-conflict">
+                    {t.MARKDOWN_LOCK_CONFLICT}
+                  </p>
+                )}
                 {!current && !loading && <p>{t.markdownOpenFailed}</p>}
                 <div
                   className="outline-surface"
@@ -2303,7 +2622,7 @@ export function MarkdownWorkspace({
                         }}
                         save={() => runDocumentSave("outline")}
                         ready={(value) => {
-                          outlineEditor.current = value;
+                          editorReady("outline", value);
                         }}
                       />
                     ) : (
@@ -2385,6 +2704,7 @@ export function MarkdownWorkspace({
                             locked,
                           )
                         }
+                        autofocus={!restoreReading.current.manuscript}
                         t={t}
                         composition={composition}
                         changed={(text) => {
@@ -2392,7 +2712,7 @@ export function MarkdownWorkspace({
                         }}
                         save={runSave}
                         ready={(value) => {
-                          editor.current = value;
+                          editorReady("manuscript", value);
                         }}
                       />
                     ) : (
@@ -2565,7 +2885,12 @@ export function MarkdownWorkspace({
               }}
               applied={(capture, saved) => {
                 const current = documentBufferFor(capture.kind);
-                if (current !== capture.session) return;
+                if (
+                  current !== capture.session ||
+                  current.external ||
+                  current.readError
+                )
+                  return;
                 current.project = saved;
                 if (current.epoch === capture.epoch) {
                   current.text = saved.text;

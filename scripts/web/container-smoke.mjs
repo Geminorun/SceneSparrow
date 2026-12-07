@@ -260,7 +260,11 @@ try {
     `const assert = require("node:assert/strict"); const fs = require("node:fs"); const root = "/data/project/markdown-projects"; assert.deepEqual(fs.readdirSync("/data/project"), ["markdown-projects"]); console.log(JSON.stringify(fs.readdirSync(root + "/" + process.argv[1]).sort()));`,
     project.projectId,
   ]);
-  assert.deepEqual(JSON.parse(storedFiles), ["manuscript.md", "project.json"]);
+  assert.deepEqual(JSON.parse(storedFiles), [
+    "AGENTS.md",
+    "manuscript.md",
+    "project.json",
+  ]);
   run(["stop", "--time", "60", restoredId]);
   assert.equal(
     run(["inspect", "--format", "{{.State.ExitCode}}", restoredId]),

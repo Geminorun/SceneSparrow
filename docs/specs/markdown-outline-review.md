@@ -16,6 +16,12 @@ configuration and execution](shared-ai-integration.md) for model calls.
 
 ## Project files and save boundaries
 
+[Direct-file Agent editing](direct-file-agent.md) adds default `AGENTS.md` guidance
+without replacing existing project instructions. The Web editor observes direct
+changes to both Markdown files and retains conflicting browser drafts alongside
+the observed saved text. Locks remain exact-text and structural-position
+instructions; external violations are reported without reverting the file.
+
 | File            | Ownership and lifecycle                                                                                                   |
 | --------------- | ------------------------------------------------------------------------------------------------------------------------- |
 | `project.json`  | Existing version 1 manifest and project identity. The supported document paths are fixed.                                 |

@@ -149,7 +149,10 @@ impl MarkdownProjects {
             .writer
             .lock()
             .map_err(|_| "MARKDOWN_STORAGE_UNAVAILABLE")?;
-        self.read_inner(id)
+        let project = self.read_inner(id)?;
+        // Read-only projects remain readable when guidance cannot be provisioned.
+        let _ = self.ensure_agent_guidance(id);
+        Ok(project)
     }
     pub fn create(&self, text: String) -> Result<MarkdownProject> {
         validate(&text)?;
@@ -172,6 +175,7 @@ impl MarkdownProjects {
             dir.join("project.json"),
             serde_json::to_vec(&manifest).map_err(|_| "MARKDOWN_PROJECT_INVALID")?,
         ))?;
+        self.ensure_agent_guidance(&id)?;
         self.read_inner(&id)
     }
 
@@ -387,6 +391,42 @@ impl MarkdownProjects {
         })
     }
 
+    fn ensure_agent_guidance(&self, id: &str) -> Result<()> {
+        let path = self.validated_directory(id)?.join("AGENTS.md");
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(mut file) => io(file.write_all(include_bytes!("project-agents.md"))),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(_) => Err("MARKDOWN_STORAGE_UNAVAILABLE"),
+        }
+    }
+    pub fn document_revisions(
+        &self,
+        id: &str,
+    ) -> Result<Vec<scenesparrow_domain::contracts::MarkdownDocumentRevision>> {
+        let _guard = self
+            .writer
+            .lock()
+            .map_err(|_| "MARKDOWN_STORAGE_UNAVAILABLE")?;
+        self.validated_directory(id)?;
+        Ok([
+            MarkdownDocumentKind::Manuscript,
+            MarkdownDocumentKind::Outline,
+        ]
+        .into_iter()
+        .map(|kind| {
+            let result = self.read_document_inner(id, kind.clone());
+            scenesparrow_domain::contracts::MarkdownDocumentRevision {
+                kind,
+                revision: result.as_ref().ok().and_then(|doc| doc.revision.clone()),
+                error: result.err().map(str::to_owned),
+            }
+        })
+        .collect())
+    }
     pub fn read_document(&self, id: &str, kind: MarkdownDocumentKind) -> Result<MarkdownDocument> {
         let _guard = self
             .writer
