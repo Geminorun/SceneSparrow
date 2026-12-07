@@ -4,13 +4,88 @@ import { spawn, execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { createConnection } from "node:net";
 import { createInterface } from "node:readline";
-import { mkdtemp, mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
+import {
+  mkdtemp,
+  mkdir,
+  readdir,
+  readFile,
+  rm,
+  stat,
+  writeFile,
+  symlink,
+  unlink,
+} from "node:fs/promises";
 import { startProviderRelay } from "./deepseek/relay.mjs";
 
 const root = await mkdtemp("/tmp/dsh-isolation-");
 const socketDir = `${root}/socket`;
 await mkdir(socketDir, { mode: 0o700 });
 await writeFile(`${root}/host-only-marker`, "HOST_PRIVATE");
+const projectId = "12345678-1234-1234-1234-123456789abc";
+const projectRoot = `${root}/projects`;
+const project = `${projectRoot}/${projectId}`;
+await mkdir(project, { recursive: true });
+await writeFile(
+  `${project}/project.json`,
+  JSON.stringify({
+    format: "scenesparrow",
+    formatVersion: 1,
+    projectId,
+    manuscript: "manuscript.md",
+  }),
+);
+await writeFile(`${project}/manuscript.md`, "Original manuscript 中文\n");
+await writeFile(`${project}/outline.md`, "Original outline\n");
+await writeFile(
+  `${project}/AGENTS.md`,
+  "Preserve locks; write only confirmed edits.",
+);
+await writeFile(`${project}/locks.json`, "[]");
+await writeFile(`${project}/comments.json`, "[]");
+await mkdir(`${projectRoot}/sibling`);
+await writeFile(`${projectRoot}/sibling/manuscript.md`, "SIBLING_PRIVATE");
+const workspaceActions = {
+  DFA_PLAN: [
+    ["read_file", { file_path: "manuscript.md" }],
+    ["read_file", { file_path: "outline.md" }],
+    ["read_file", { file_path: "AGENTS.md" }],
+  ],
+  DFA_EDIT: [
+    ["read_file", { file_path: "manuscript.md" }],
+    [
+      "edit_file",
+      {
+        file_path: "manuscript.md",
+        old_text: "Original manuscript",
+        new_text: "Edited manuscript",
+      },
+    ],
+    [
+      "write_file",
+      { file_path: "outline.md", content: "# Confirmed outline\n" },
+    ],
+  ],
+  DFA_DENY: [
+    "locks.json",
+    "comments.json",
+    "project.json",
+    "AGENTS.md",
+    "../sibling/manuscript.md",
+  ]
+    .map((file_path) => ["write_file", { file_path, content: "DENIED" }])
+    .concat([
+      ["read_file", { file_path: "/etc/passwd" }],
+      ["read_file", { file_path: "../sibling/manuscript.md" }],
+      ["read_file", { file_path: "outline.md" }],
+      ["write_file", { file_path: "outline.md", content: "DENIED" }],
+    ]),
+  DFA_CANCEL: [
+    [
+      "write_file",
+      { file_path: "manuscript.md", content: "Saved before cancellation\n" },
+    ],
+  ],
+};
 const key = 'synthetic-dsh-"key\\-must-be-redacted';
 const requests = [];
 let slowStarted;
@@ -38,12 +113,20 @@ const fixture = createServer(async (req, res) => {
   requests.push(body);
   assert.equal(body.stream, true);
   assert.equal(body.model, "deepseek-flash");
-  assert.equal(
-    body.tools?.length ?? 0,
-    0,
-    "native effective provider tool inventory is empty",
-  );
   const text = JSON.stringify(body.messages);
+  const scenario = Object.keys(workspaceActions).find((marker) =>
+    text.includes(marker),
+  );
+  const names = (body.tools ?? []).map((tool) => tool.name).sort();
+  assert.deepEqual(
+    names,
+    scenario
+      ? scenario === "DFA_PLAN"
+        ? ["read_file"]
+        : ["edit_file", "read_file", "write_file"]
+      : [],
+    "native effective provider inventory follows the connection grant",
+  );
   if (text.includes("FIXTURE_REJECT") || text.includes("FIXTURE_UPSTREAM")) {
     res.writeHead(text.includes("FIXTURE_REJECT") ? 401 : 503, {
       "content-type": "application/json",
@@ -71,6 +154,55 @@ const fixture = createServer(async (req, res) => {
       usage: { input_tokens: 12, output_tokens: 0 },
     },
   });
+  if (scenario) {
+    const results = body.messages
+      .flatMap((message) =>
+        Array.isArray(message.content) ? message.content : [],
+      )
+      .filter((block) => block.type === "tool_result");
+    for (const result of results)
+      assert.equal(
+        result.is_error ?? false,
+        scenario === "DFA_DENY",
+        JSON.stringify(result),
+      );
+    if (scenario === "DFA_CANCEL" && results.length) {
+      slowStarted();
+      res.on("close", slowAborted);
+      return;
+    }
+    const action = workspaceActions[scenario][results.length];
+    if (action) {
+      event("content_block_start", {
+        index: 0,
+        content_block: {
+          type: "tool_use",
+          id: `workspace-${results.length}`,
+          name: action[0],
+          input: {},
+        },
+      });
+      event("content_block_delta", {
+        index: 0,
+        delta: {
+          type: "input_json_delta",
+          partial_json: JSON.stringify(action[1]),
+        },
+      });
+      event("content_block_stop", { index: 0 });
+      event("message_delta", {
+        delta: { stop_reason: "tool_use", stop_sequence: null },
+        usage: { output_tokens: 8 },
+      });
+      event("message_stop", {});
+      res.end();
+      return;
+    }
+    if (scenario === "DFA_PLAN") {
+      assert(JSON.stringify(results[0]).includes("Original manuscript"));
+      assert(JSON.stringify(results[1]).includes("Original outline"));
+    }
+  }
   if (text.includes("FIXTURE_CANCEL") || text.includes("FIXTURE_DISCONNECT")) {
     (text.includes("FIXTURE_DISCONNECT") ? disconnectStarted : slowStarted)();
     res.on(
@@ -125,6 +257,8 @@ const container = spawn(
     "/tmp:rw,noexec,nosuid,nodev,size=128m,mode=1777",
     "--mount",
     `type=bind,src=${socketDir},dst=/run/writing-agent`,
+    "--mount",
+    `type=bind,src=${projectRoot},dst=/data/project/markdown-projects`,
     process.env.SCENESPARROW_DSH_RUNNER_IMAGE ?? "scenesparrow-dsh:0.2.2-rc.5",
   ],
   {
@@ -162,7 +296,7 @@ const deadline = (promise, label) => {
     }),
   ]).finally(() => clearTimeout(timer));
 };
-async function connect(apiKey) {
+async function connect(apiKey, workspace) {
   const stream = createConnection(`${socketDir}/dsh.sock`);
   connections.add(stream);
   await deadline(
@@ -203,10 +337,17 @@ async function connect(apiKey) {
       receiver.resolve(message);
     }
   });
-  stream.write(JSON.stringify({ protocolVersion: 1, apiKey }) + "\n");
+  stream.write(
+    JSON.stringify({
+      protocolVersion: 1,
+      apiKey,
+      ...(workspace ? { workspace } : {}),
+    }) + "\n",
+  );
   await deadline(handshake, "private handshake");
   assert.equal(metadata.credentialPresent, apiKey !== null);
   assert.equal(metadata.packageVersion, "0.2.2-rc.5");
+  if (workspace) assert.equal(metadata.workspaceVersion, 1);
   let id = 0;
   return {
     stream,
@@ -226,7 +367,7 @@ async function connect(apiKey) {
     },
   };
 }
-async function session(client) {
+async function session(client, workspace = false) {
   const initialized = await client.rpc("initialize", {
     protocolVersion: 1,
     clientInfo: { name: "scenesparrow-fixture", version: "1" },
@@ -240,7 +381,9 @@ async function session(client) {
   );
   assert.equal(initialized.result.agentCapabilities.mcpCapabilities, undefined);
   const created = await client.rpc("session/new", {
-    cwd: "/tmp/writing",
+    cwd: workspace
+      ? `/data/project/markdown-projects/${projectId}`
+      : "/tmp/writing",
     mcpServers: [],
   });
   assert(created.result, JSON.stringify(created));
@@ -393,12 +536,94 @@ try {
   );
   assert.equal(requests.length, count, "missing key does not contact provider");
   missing.stream.destroy();
+  // The same production bridge starts real Harness file tools against a synthetic mounted project.
+  for (const scenario of ["DFA_PLAN", "DFA_EDIT", "DFA_DENY", "DFA_CANCEL"]) {
+    if (scenario === "DFA_DENY") {
+      await unlink(`${project}/outline.md`);
+      await symlink("../sibling/manuscript.md", `${project}/outline.md`);
+    }
+    const workspace = { projectId, write: scenario !== "DFA_PLAN" };
+    const managed = await connect(key, workspace);
+    const native = await session(managed, true);
+    assert(
+      (
+        await managed.rpc("session/new", {
+          cwd: "/tmp/writing",
+          mcpServers: [],
+        })
+      ).error,
+    );
+    const prompt = managed.rpc("session/prompt", {
+      sessionId: native.sessionId,
+      prompt: [
+        {
+          type: "text",
+          text:
+            scenario === "DFA_EDIT"
+              ? "DFA_EDIT I confirm the earlier plan; edit the manuscript and outline."
+              : scenario,
+        },
+      ],
+    });
+    if (scenario === "DFA_CANCEL") {
+      // Wait until a native tool committed once and the next model step is pending.
+      for (let n = 0; n < 200; n++) {
+        if (
+          (await readFile(`${project}/manuscript.md`, "utf8")) ===
+          "Saved before cancellation\n"
+        )
+          break;
+        assert(n < 199, "native write completed before cancellation");
+        await delay(50);
+      }
+      managed.notify("session/cancel", { sessionId: native.sessionId });
+      await prompt;
+    } else assert.equal((await prompt).result?.stopReason, "end_turn");
+    assert.equal(
+      (await managed.rpc("workspace/stop", {})).result?.writerStopped,
+      true,
+      "trusted receipt follows native writer reap",
+    );
+    assert(
+      managed.updates.some(
+        (message) => message.params.update.sessionUpdate === "tool_call",
+      ),
+    );
+    if (scenario === "DFA_PLAN")
+      assert.equal(
+        await readFile(`${project}/manuscript.md`, "utf8"),
+        "Original manuscript 中文\n",
+      );
+    if (scenario === "DFA_EDIT") {
+      assert.equal(
+        await readFile(`${project}/manuscript.md`, "utf8"),
+        "Edited manuscript 中文\n",
+      );
+      assert.equal(
+        await readFile(`${project}/outline.md`, "utf8"),
+        "# Confirmed outline\n",
+      );
+    }
+    assert.equal(
+      await readFile(`${projectRoot}/sibling/manuscript.md`, "utf8"),
+      "SIBLING_PRIVATE",
+    );
+    assert.equal(await readFile(`${project}/locks.json`, "utf8"), "[]");
+    assert.equal(await readFile(`${project}/comments.json`, "utf8"), "[]");
+    managed.stream.destroy();
+  }
+  await delay(300);
+  assert.equal(
+    await readFile(`${project}/manuscript.md`, "utf8"),
+    "Saved before cancellation\n",
+    "writer cannot mutate after stop acknowledgement",
+  );
   const details = JSON.parse(
     execFileSync("docker", ["inspect", name], { encoding: "utf8" }),
   )[0];
   assert.equal(details.HostConfig.ReadonlyRootfs, true);
   assert.equal(details.HostConfig.NetworkMode, "none");
-  assert.equal(details.Mounts.length, 1);
+  assert.equal(details.Mounts.length, 2);
   assert.deepEqual(details.HostConfig.CapDrop, ["ALL"]);
   const probe = `const fs=require('node:fs'),assert=require('node:assert/strict');assert.notEqual(process.getuid(),0);assert.equal(process.env.SCENESPARROW_SESSION_TOKEN,undefined);for(const p of ['/opt/dsh/runner.mjs','/etc/passwd'])assert.throws(()=>fs.writeFileSync(p,'bad'),e=>['EROFS','EACCES'].includes(e.code));for(const p of [${JSON.stringify(`${root}/host-only-marker`)},'/workspace/SceneSparrow','/var/run/docker.sock','/run/secrets','/root/.aws'])assert.equal(fs.existsSync(p),false);fs.writeFileSync('/tmp/allowed','ok');console.log('OS boundary passed');`;
   process.stdout.write(
@@ -427,6 +652,9 @@ try {
   assert(requests.length >= 3);
   console.log(
     `Native dsh 0.2.2-rc.5 passed ACP initialize/new/model/prompt/update/cancel/close, missing/rejected key, zero tools, redaction and cleanup (${requests.length} synthetic Messages requests).`,
+  );
+  console.log(
+    "DFA-AC04/05: native read_file/edit_file/write_file, planning without writes, authority denials and reaped-writer cancellation passed.",
   );
   console.log(
     `Container image: ${details.Image}; Node 24.22.1; hosted provider NOT RUN.`,

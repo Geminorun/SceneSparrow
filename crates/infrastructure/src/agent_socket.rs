@@ -108,6 +108,12 @@ impl AgentSocket {
             }
         }
     }
+
+    /// Cleanup must wait for a trusted writer-stop receipt even after turn cancellation.
+    pub(super) fn begin_cleanup(&mut self, timeout: Duration) {
+        self.cancelled = Arc::new(AtomicBool::new(false));
+        self.deadline = Instant::now() + timeout;
+    }
 }
 
 impl Drop for AgentSocket {

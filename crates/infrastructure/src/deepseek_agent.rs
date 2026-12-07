@@ -453,6 +453,17 @@ mod tests {
     }
 }
 impl WritingAgent for WritingAgents {
+    fn run_workspace(
+        &self,
+        input: WorkspaceAgentInput,
+        cancelled: Arc<AtomicBool>,
+        emit: &mut dyn FnMut(AgentDelta) -> Result<()>,
+    ) -> Result<AgentOutput> {
+        if input.engine_id != "deepseek" {
+            return Err("AGENT_WORKSPACE_UNAVAILABLE");
+        }
+        self.deepseek.run_workspace(input, cancelled, emit)
+    }
     fn catalog(&self) -> Result<Vec<AgentEngine>> {
         let mut engines = self.codex.catalog()?;
         engines.extend(self.deepseek.catalog()?);
@@ -476,6 +487,225 @@ impl WritingAgent for WritingAgents {
             "deepseek" => self.deepseek.run(input, cancelled, emit),
             _ => Err("AGENT_UNAVAILABLE"),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod workspace_tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::net::UnixListener,
+        sync::atomic::Ordering,
+        thread,
+    };
+
+    fn input(write_grant: bool) -> WorkspaceAgentInput {
+        WorkspaceAgentInput {
+            engine_id: "deepseek".into(),
+            model_id: "deepseek-flash".into(),
+            project_id: "12345678-1234-1234-1234-123456789abc".into(),
+            write_grant,
+            instruction: "Please explain 中文".into(),
+            history: vec![
+                WorkspaceMessage {
+                    role: WorkspaceRole::User,
+                    text: "Earlier question".into(),
+                },
+                WorkspaceMessage {
+                    role: WorkspaceRole::Assistant,
+                    text: "Earlier plan".into(),
+                },
+            ],
+        }
+    }
+    fn fixture(
+        mode: &'static str,
+        write: bool,
+    ) -> (
+        tempfile::TempDir,
+        DeepSeekAgent,
+        Arc<AtomicBool>,
+        thread::JoinHandle<()>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("dsh.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let receipt = stopped.clone();
+        let worker = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            let handshake: Value = serde_json::from_str(&first).unwrap();
+            assert_eq!(
+                handshake,
+                json!({"protocolVersion":1,"apiKey":"SYNTHETIC_ONLY","workspace":{"projectId":"12345678-1234-1234-1234-123456789abc","write":write}})
+            );
+            if mode == "old-close" {
+                return;
+            }
+            let mut greeting = json!({"protocolVersion":1,"ready":true,"engine":"deepseek","packageVersion":"0.2.2-rc.5","credentialPresent":true});
+            if mode != "old" {
+                greeting["workspaceVersion"] = json!(1);
+            }
+            writeln!(stream, "{greeting}").unwrap();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                assert_ne!(mode, "old", "older runner receives no native methods");
+                let message: Value = serde_json::from_str(&line).unwrap();
+                let id = &message["id"];
+                let mut send = |value: Value| {
+                    writeln!(stream, "{value}").unwrap();
+                };
+                match message["method"].as_str().unwrap() {
+                    "initialize" => send(
+                        json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentInfo":{"name":"deepseek-harness-acp"}}}),
+                    ),
+                    "session/new" => {
+                        assert_eq!(
+                            message["params"],
+                            json!({"cwd":"/data/project/markdown-projects/12345678-1234-1234-1234-123456789abc","mcpServers":[]})
+                        );
+                        send(
+                            json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"native-session","configOptions":[{"id":"model","type":"select","options":[{"name":"Flash","value":"[\"deepseek-official\",\"deepseek-flash\"]"}]}]}}),
+                        );
+                    }
+                    "session/set_config_option" => send(
+                        json!({"jsonrpc":"2.0","id":id,"result":{"configOptions":[{"id":"model","currentValue":message["params"]["value"]}]}}),
+                    ),
+                    "session/prompt" => {
+                        let prompt: Value = serde_json::from_str(
+                            message["params"]["prompt"][0]["text"].as_str().unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            prompt,
+                            json!({"instruction":"Please explain 中文","conversation":[{"role":"user","text":"Earlier question"},{"role":"assistant","text":"Earlier plan"}]})
+                        );
+                        send(
+                            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-session","update":{"sessionUpdate":"tool_call","toolCallId":"read-1","kind":"read"}}}),
+                        );
+                        if mode != "cancel" {
+                            send(
+                                json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-session","update":{"sessionUpdate":"tool_call_update","toolCallId":"read-1","status":"completed"}}}),
+                            );
+                            send(
+                                json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"native-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Answer 中文"}}}}),
+                            );
+                            send(
+                                json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}),
+                            );
+                        }
+                    }
+                    "workspace/stop" => {
+                        if mode == "uncertain" {
+                            return;
+                        }
+                        thread::sleep(Duration::from_millis(30));
+                        receipt.store(true, Ordering::Release);
+                        send(json!({"jsonrpc":"2.0","id":id,"result":{"writerStopped":true}}));
+                        break;
+                    }
+                    method => panic!("Unexpected workspace method {method}"),
+                }
+            }
+        });
+        let agent = DeepSeekAgent::new(
+            Some(socket),
+            Arc::new(|| Ok(CredentialLease::new(Some("SYNTHETIC_ONLY".into())))),
+        );
+        (dir, agent, stopped, worker)
+    }
+    #[test]
+    fn dfa_ac04_workspace_transports_only_chat_and_waits_for_writer_stop() {
+        for write in [false, true] {
+            let (_dir, agent, stopped, worker) = fixture("ok", write);
+            let mut text = String::new();
+            let mut tools = 0;
+            let result = agent
+                .run_workspace(
+                    input(write),
+                    Arc::new(AtomicBool::new(false)),
+                    &mut |delta| {
+                        match delta {
+                            AgentDelta::Text(chunk) => text.push_str(&chunk),
+                            AgentDelta::Progress(_) => tools += 1,
+                            AgentDelta::Request(_) => panic!("No snapshot capture"),
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            assert!(stopped.load(Ordering::Acquire));
+            assert_eq!(tools, 2);
+            assert_eq!(result.reply, text);
+            assert_eq!(text, "Answer 中文");
+            assert!(result.changes.is_none() && result.replacement.is_none());
+            worker.join().unwrap();
+        }
+    }
+    #[test]
+    fn dfa_ac05_cancel_and_emit_failure_wait_for_stop_and_lost_ack_is_uncertain() {
+        for mode in ["cancel", "emit", "uncertain"] {
+            let (_dir, agent, stopped, worker) = fixture(mode, true);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let flag = cancelled.clone();
+            let result = agent.run_workspace(input(true), cancelled, &mut |_| {
+                if mode == "cancel" {
+                    flag.store(true, Ordering::Release);
+                }
+                if mode == "emit" {
+                    Err("AGENT_TURN_SETTLED")
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(
+                result.err(),
+                Some(match mode {
+                    "cancel" => "AGENT_CANCELLED",
+                    "emit" => "AGENT_TURN_SETTLED",
+                    _ => "AGENT_WORKSPACE_STOP_UNCONFIRMED",
+                })
+            );
+            assert_eq!(stopped.load(Ordering::Acquire), mode != "uncertain");
+            worker.join().unwrap();
+        }
+    }
+    #[test]
+    fn dfa_ac05_older_runner_and_unsupported_engine_fail_without_a_prompt() {
+        for mode in ["old", "old-close"] {
+            let (_dir, agent, _stopped, worker) = fixture(mode, false);
+            assert_eq!(
+                agent
+                    .run_workspace(input(false), Arc::new(AtomicBool::new(false)), &mut |_| Ok(
+                        ()
+                    ))
+                    .err(),
+                Some("AGENT_WORKSPACE_UNAVAILABLE")
+            );
+            worker.join().unwrap();
+        }
+        let agent = DeepSeekAgent::new(
+            None,
+            Arc::new(|| panic!("Unsupported engine cannot lease a credential")),
+        );
+        let mut other = input(false);
+        other.engine_id = "codex".into();
+        assert_eq!(
+            agent
+                .run_workspace(other, Arc::new(AtomicBool::new(false)), &mut |_| Ok(()))
+                .err(),
+            Some("AGENT_WORKSPACE_UNAVAILABLE")
+        );
     }
 }
 
@@ -573,6 +803,72 @@ impl DeepSeekAgent {
     }
 }
 impl WritingAgent for DeepSeekAgent {
+    fn run_workspace(
+        &self,
+        input: WorkspaceAgentInput,
+        cancelled: Arc<AtomicBool>,
+        emit: &mut dyn FnMut(AgentDelta) -> Result<()>,
+    ) -> Result<AgentOutput> {
+        if input.engine_id != "deepseek" {
+            return Err("AGENT_WORKSPACE_UNAVAILABLE");
+        }
+        if uuid::Uuid::parse_str(&input.project_id)
+            .ok()
+            .map(|id| id.to_string())
+            .as_deref()
+            != Some(input.project_id.as_str())
+            || input.instruction.trim().is_empty()
+            || input.instruction.contains('\0')
+            || input.history.len() > 64
+            || input
+                .history
+                .iter()
+                .any(|message| message.text.contains('\0'))
+        {
+            return Err("AGENT_CONTEXT_INVALID");
+        }
+        let text = serde_json::to_string(&json!({
+            "instruction": input.instruction,
+            "conversation": input.history.iter().map(|message| json!({
+                "role": match message.role { WorkspaceRole::User => "user", WorkspaceRole::Assistant => "assistant" },
+                "text": message.text,
+            })).collect::<Vec<_>>(),
+        })).map_err(|_| "AGENT_CONTEXT_LIMIT")?;
+        if text.len() > 512 * 1024 {
+            return Err("AGENT_CONTEXT_LIMIT");
+        }
+        let lease = (self.credential)()?;
+        if lease.expose().is_none() {
+            return Err("AGENT_DEEPSEEK_CREDENTIAL_REQUIRED");
+        }
+        #[cfg(unix)]
+        {
+            let reply = native::prompt_with_workspace(
+                self.socket.as_deref(),
+                lease,
+                native::Prompt {
+                    model: &input.model_id,
+                    text: &text,
+                    capture_instructions: None,
+                    structured: false,
+                    max_bytes: MAX_OUTPUT_BYTES,
+                },
+                cancelled,
+                emit,
+                Some(&input),
+            )?;
+            Ok(AgentOutput {
+                reply,
+                replacement: None,
+                changes: None,
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (lease, text, cancelled, emit);
+            Err("AGENT_WORKSPACE_UNAVAILABLE")
+        }
+    }
     fn catalog(&self) -> Result<Vec<AgentEngine>> {
         let _guard = self.discovery.try_lock().map_err(|_| "AGENT_BUSY")?;
         let entry = if self.socket.is_none() {
@@ -636,9 +932,13 @@ mod native {
         next_id: u64,
         session: Option<String>,
         active: bool,
+        workspace: bool,
     }
     impl Drop for Rpc {
         fn drop(&mut self) {
+            if self.workspace {
+                let _ = self.stop_workspace();
+            }
             if let Some(session) = self.session.take() {
                 if self.active {
                     let _ = self.socket.send(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}}));
@@ -715,39 +1015,96 @@ mod native {
             cancelled: Arc<AtomicBool>,
             timeout: Duration,
         ) -> Result<(Self, Vec<(AgentModel, String)>)> {
+            Self::connect_with_workspace(socket, lease, cancelled, timeout, None)
+        }
+        fn connect_with_workspace(
+            socket: Option<&Path>,
+            lease: &CredentialLease,
+            cancelled: Arc<AtomicBool>,
+            timeout: Duration,
+            workspace: Option<&WorkspaceAgentInput>,
+        ) -> Result<(Self, Vec<(AgentModel, String)>)> {
             let mut rpc = Self {
                 socket: AgentSocket::connect(socket, cancelled, timeout, MAX_LINE)?,
                 next_id: 1,
                 session: None,
                 active: false,
+                workspace: false,
             };
-            rpc.socket
-                .send(json!({"protocolVersion":1,"apiKey":lease.expose()}))?;
-            let greeting = deny_server_request(rpc.socket.receive()?)?;
-            if greeting["protocolVersion"] != 1
-                || greeting["ready"] != true
-                || greeting["engine"] != "deepseek"
-                || greeting["packageVersion"] != "0.2.2-rc.5"
-                || greeting["credentialPresent"] != lease.expose().is_some()
-            {
-                return Err("AGENT_PROTOCOL_INVALID");
+            let mut handshake = json!({"protocolVersion":1,"apiKey":lease.expose()});
+            if let Some(input) = workspace {
+                handshake["workspace"] =
+                    json!({"projectId": input.project_id, "write": input.write_grant});
             }
-            let initialized = rpc.call("initialize", json!({"protocolVersion":1,"clientInfo":{"name":"scenesparrow-writing","version":"1.0.0"},"clientCapabilities":{}}))?;
-            if initialized["protocolVersion"] != 1
-                || initialized["agentInfo"]["name"] != "deepseek-harness-acp"
-            {
-                return Err("AGENT_PROTOCOL_INVALID");
+            rpc.socket.send(handshake)?;
+            let greeting = deny_server_request(rpc.socket.receive().map_err(|error| {
+                if workspace.is_some() {
+                    "AGENT_WORKSPACE_UNAVAILABLE"
+                } else {
+                    error
+                }
+            })?)?;
+            if workspace.is_some() && greeting["workspaceVersion"] != 1 {
+                return Err("AGENT_WORKSPACE_UNAVAILABLE");
             }
-            let created = rpc.call("session/new", json!({"cwd":"/tmp/writing","mcpServers":[]}))?;
-            rpc.session = Some(
-                created["sessionId"]
-                    .as_str()
-                    .filter(|s| label(s, 256))
-                    .ok_or("AGENT_PROTOCOL_INVALID")?
-                    .into(),
-            );
-            let models = models(&created)?;
-            Ok((rpc, models))
+            rpc.workspace = workspace.is_some();
+            let initialize = (|| {
+                if greeting["protocolVersion"] != 1
+                    || greeting["ready"] != true
+                    || greeting["engine"] != "deepseek"
+                    || greeting["packageVersion"] != "0.2.2-rc.5"
+                    || greeting["credentialPresent"] != lease.expose().is_some()
+                {
+                    return Err("AGENT_PROTOCOL_INVALID");
+                }
+                let initialized = rpc.call("initialize", json!({"protocolVersion":1,"clientInfo":{"name":"scenesparrow-writing","version":"1.0.0"},"clientCapabilities":{}}))?;
+                if initialized["protocolVersion"] != 1
+                    || initialized["agentInfo"]["name"] != "deepseek-harness-acp"
+                {
+                    return Err("AGENT_PROTOCOL_INVALID");
+                }
+                let cwd = workspace
+                    .map(|input| format!("/data/project/markdown-projects/{}", input.project_id))
+                    .unwrap_or_else(|| "/tmp/writing".into());
+                let created = rpc.call("session/new", json!({"cwd":cwd,"mcpServers":[]}))?;
+                rpc.session = Some(
+                    created["sessionId"]
+                        .as_str()
+                        .filter(|s| label(s, 256))
+                        .ok_or("AGENT_PROTOCOL_INVALID")?
+                        .into(),
+                );
+                let models = models(&created)?;
+                Ok(models)
+            })();
+            match initialize {
+                Ok(models) => Ok((rpc, models)),
+                Err(error) => {
+                    if rpc.workspace {
+                        rpc.stop_workspace()?;
+                    }
+                    Err(error)
+                }
+            }
+        }
+        fn stop_workspace(&mut self) -> Result<()> {
+            self.socket.begin_cleanup(Duration::from_secs(5));
+            let result = (|| {
+                let id = self.request("workspace/stop", json!({}))?;
+                loop {
+                    let message = self.receive()?;
+                    if message["id"] == id {
+                        if Self::response(&message, id)?["writerStopped"] != true {
+                            return Err("AGENT_PROTOCOL_INVALID");
+                        }
+                        return Ok(());
+                    }
+                }
+            })();
+            // Do not replay stop or ACP close after an uncertain transport failure.
+            self.workspace = false;
+            self.session = None;
+            result.map_err(|_| "AGENT_WORKSPACE_STOP_UNCONFIRMED")
         }
         fn receive(&mut self) -> Result<Value> {
             let message = self.socket.receive()?;
@@ -920,107 +1277,127 @@ mod native {
         cancelled: Arc<AtomicBool>,
         emit: &mut dyn FnMut(AgentDelta) -> Result<()>,
     ) -> Result<String> {
+        prompt_with_workspace(socket, lease, prompt, cancelled, emit, None)
+    }
+    pub(super) fn prompt_with_workspace(
+        socket: Option<&Path>,
+        lease: CredentialLease,
+        prompt: Prompt<'_>,
+        cancelled: Arc<AtomicBool>,
+        emit: &mut dyn FnMut(AgentDelta) -> Result<()>,
+        workspace: Option<&WorkspaceAgentInput>,
+    ) -> Result<String> {
         if prompt.text.len() > 512 * 1024 {
             return Err("AGENT_CONTEXT_LIMIT");
         }
-        let (mut rpc, models) = Rpc::connect(
+        let (mut rpc, models) = Rpc::connect_with_workspace(
             socket,
             &lease,
             cancelled,
             TURN_TIMEOUT - Duration::from_secs(2),
+            workspace,
         )?;
         drop(lease);
-        let opaque = models
-            .iter()
-            .find(|(m, _)| m.id == prompt.model)
-            .map(|(_, value)| value)
-            .ok_or("AGENT_MODEL_UNAVAILABLE")?;
-        let selection = rpc.call(
-            "session/set_config_option",
-            json!({"sessionId":rpc.session,"configId":"model","value":opaque}),
-        )?;
-        if model_config(&selection)?["currentValue"] != opaque.as_str() {
-            return Err("AGENT_MODEL_UNAVAILABLE");
-        }
-        if prompt.structured {
-            emit(AgentDelta::Progress("agentWorking".into()))?;
-        }
-        let id = rpc.request(
-            "session/prompt",
-            json!({"sessionId":rpc.session,"prompt":[{"type":"text","text":prompt.text}]}),
-        )?;
-        if let Some(instructions) = prompt.capture_instructions {
-            let _ = emit(AgentDelta::Request(AgentRequestPayload {
-                engine_id: "deepseek".into(),
-                model_id: prompt.model.into(),
-                instructions: instructions.into(),
-                text: prompt.text.into(),
-            }));
-        }
-        rpc.active = true;
-        let mut raw = String::new();
-        let mut emitted_bytes = 0;
-        let mut batches = 0;
-        let mut flushed = Instant::now();
-        loop {
-            let message = rpc.receive()?;
-            if message.get("id").is_some() {
-                let result = Rpc::response(&message, id)?;
-                if result["stopReason"] != "end_turn" {
-                    return Err("AGENT_RUNTIME_FAILED");
-                }
-                rpc.active = false;
-                if raw.trim().is_empty() {
-                    return Err("AGENT_OUTPUT_INVALID");
-                }
-                if !prompt.structured && raw.len() > emitted_bytes {
-                    emit(AgentDelta::Text(raw[emitted_bytes..].into()))?;
-                }
-                return Ok(raw);
+        let outcome = (|| {
+            let opaque = models
+                .iter()
+                .find(|(m, _)| m.id == prompt.model)
+                .map(|(_, value)| value)
+                .ok_or("AGENT_MODEL_UNAVAILABLE")?;
+            let selection = rpc.call(
+                "session/set_config_option",
+                json!({"sessionId":rpc.session,"configId":"model","value":opaque}),
+            )?;
+            if model_config(&selection)?["currentValue"] != opaque.as_str() {
+                return Err("AGENT_MODEL_UNAVAILABLE");
             }
-            let update = rpc.update(&message)?;
-            match update["sessionUpdate"].as_str() {
-                Some("agent_message_chunk") => {
-                    if update["content"]["type"] != "text" {
-                        return Err("AGENT_CAPABILITY_DENIED");
+            if prompt.structured {
+                emit(AgentDelta::Progress("agentWorking".into()))?;
+            }
+            let id = rpc.request(
+                "session/prompt",
+                json!({"sessionId":rpc.session,"prompt":[{"type":"text","text":prompt.text}]}),
+            )?;
+            if let Some(instructions) = prompt.capture_instructions {
+                let _ = emit(AgentDelta::Request(AgentRequestPayload {
+                    engine_id: "deepseek".into(),
+                    model_id: prompt.model.into(),
+                    instructions: instructions.into(),
+                    text: prompt.text.into(),
+                }));
+            }
+            rpc.active = true;
+            let mut raw = String::new();
+            let mut emitted_bytes = 0;
+            let mut batches = 0;
+            let mut flushed = Instant::now();
+            loop {
+                let message = rpc.receive()?;
+                if message.get("id").is_some() {
+                    let result = Rpc::response(&message, id)?;
+                    if result["stopReason"] != "end_turn" {
+                        return Err("AGENT_RUNTIME_FAILED");
                     }
-                    let delta = update["content"]["text"]
-                        .as_str()
-                        .ok_or("AGENT_PROTOCOL_INVALID")?;
-                    if delta.contains('\0') {
+                    rpc.active = false;
+                    if raw.trim().is_empty() {
                         return Err("AGENT_OUTPUT_INVALID");
                     }
-                    raw.push_str(delta);
-                }
-                Some("agent_thought_chunk" | "usage_update") => {}
-                Some("config_option_update") => {
-                    if model_config(update)?["currentValue"] != opaque.as_str() {
-                        return Err("AGENT_MODEL_UNAVAILABLE");
+                    if !prompt.structured && raw.len() > emitted_bytes {
+                        emit(AgentDelta::Text(raw[emitted_bytes..].into()))?;
                     }
+                    return Ok(raw);
                 }
-                _ => return Err("AGENT_CAPABILITY_DENIED"),
-            }
-            if raw.len()
-                > if prompt.structured {
-                    prompt.max_bytes * 6
-                } else {
-                    prompt.max_bytes
+                let update = rpc.update(&message)?;
+                match update["sessionUpdate"].as_str() {
+                    Some("agent_message_chunk") => {
+                        if update["content"]["type"] != "text" {
+                            return Err("AGENT_CAPABILITY_DENIED");
+                        }
+                        let delta = update["content"]["text"]
+                            .as_str()
+                            .ok_or("AGENT_PROTOCOL_INVALID")?;
+                        if delta.contains('\0') {
+                            return Err("AGENT_OUTPUT_INVALID");
+                        }
+                        raw.push_str(delta);
+                    }
+                    Some("agent_thought_chunk" | "usage_update") => {}
+                    Some("tool_call" | "tool_call_update") if workspace.is_some() => {
+                        emit(AgentDelta::Progress("agentWorking".into()))?;
+                    }
+                    Some("config_option_update") => {
+                        if model_config(update)?["currentValue"] != opaque.as_str() {
+                            return Err("AGENT_MODEL_UNAVAILABLE");
+                        }
+                    }
+                    _ => return Err("AGENT_CAPABILITY_DENIED"),
                 }
-            {
-                return Err("AGENT_OUTPUT_LIMIT");
+                if raw.len()
+                    > if prompt.structured {
+                        prompt.max_bytes * 6
+                    } else {
+                        prompt.max_bytes
+                    }
+                {
+                    return Err("AGENT_OUTPUT_LIMIT");
+                }
+                let added = raw.len() - emitted_bytes;
+                if !prompt.structured
+                    && (added >= 2048
+                        || (added > 0
+                            && batches < 180
+                            && flushed.elapsed() >= Duration::from_millis(600)))
+                {
+                    emit(AgentDelta::Text(raw[emitted_bytes..].into()))?;
+                    emitted_bytes = raw.len();
+                    batches += 1;
+                    flushed = Instant::now();
+                }
             }
-            let added = raw.len() - emitted_bytes;
-            if !prompt.structured
-                && (added >= 2048
-                    || (added > 0
-                        && batches < 180
-                        && flushed.elapsed() >= Duration::from_millis(600)))
-            {
-                emit(AgentDelta::Text(raw[emitted_bytes..].into()))?;
-                emitted_bytes = raw.len();
-                batches += 1;
-                flushed = Instant::now();
-            }
+        })();
+        if workspace.is_some() {
+            rpc.stop_workspace()?;
         }
+        outcome
     }
 }

@@ -147,3 +147,35 @@ Source reference: upstream ACP documentation at
 [`4b399c39a6d1479cd84ca591b4d7c88e24d38a96`](https://github.com/deepseek-ai/deepseek-harness/blob/4b399c39a6d1479cd84ca591b4d7c88e24d38a96/packages/bundle/acp-app/README.zh.md).
 The installed package's effective behavior, rather than its generic default
 profile, determines the restrictions verified here.
+
+## Explicit managed workspace turns
+
+DFA-T02 adds an internal `WritingAgent::run_workspace` port; the normal Agent
+pane handoff remains DFA-T03. Legacy text consumers above keep the same profile
+and protocol. Only DeepSeek currently implements the workspace port.
+
+The private handshake may additionally contain
+`"workspace": { "projectId": "<canonical-project-uuid>", "write": false }`.
+The bridge validates that project's manifest in the existing Compose project
+volume and advertises `workspaceVersion: 1`. Its sole admitted session CWD is
+`/data/project/markdown-projects/<canonical-project-uuid>`. No document text is
+carried by this grant. Prompts carry only the user's instruction and the current
+conversation. Runners without the explicit capability fail unavailable before
+any prompt. The standalone text launcher does not mount a project volume.
+
+Read-only turns expose `read_file` for manuscript, outline, manifest, locks,
+comments and project guidance. Set `write: true` only after conversation
+confirmation and the caller's save/fence boundary; then `write_file` and
+`edit_file` can atomically replace only `manuscript.md` and `outline.md`.
+`read_file` returns bounded windows with `next_offset` continuation. Exact
+basenames, verified directory handles, no-follow regular-file checks, bounded
+UTF-8 and pre-replacement checks constrain access. There is no shell, MCP,
+credential mount or app-data mount. The named project volume remains a trusted
+single-operator deployment boundary; this is not multi-user OS isolation.
+
+Finish every managed connection with the bridge-owned `workspace/stop` request.
+Its `writerStopped: true` result is sent only after terminating and reaping the
+native process. The Rust adapter waits for that receipt after success, failure
+and cancellation. `AGENT_WORKSPACE_STOP_UNCONFIRMED` means a future caller must
+retain its write fence until writer shutdown is independently established.
+See [runtime evidence and validation limits](validation/direct-file-runtime.md).

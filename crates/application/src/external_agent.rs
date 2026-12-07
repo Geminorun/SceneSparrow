@@ -128,6 +128,23 @@ pub struct AgentInput {
     pub context: AgentContext,
     pub text: String,
 }
+/// Only human conversation crosses this port; project context stays on disk.
+pub struct WorkspaceAgentInput {
+    pub engine_id: String,
+    pub model_id: String,
+    pub project_id: String,
+    pub write_grant: bool,
+    pub instruction: String,
+    pub history: Vec<WorkspaceMessage>,
+}
+pub enum WorkspaceRole {
+    User,
+    Assistant,
+}
+pub struct WorkspaceMessage {
+    pub role: WorkspaceRole,
+    pub text: String,
+}
 pub enum AgentDelta {
     /// Internal allowlisted payload; never publish through the event stream.
     Request(AgentRequestPayload),
@@ -163,6 +180,16 @@ pub fn batch_output(raw: &str) -> Result<AgentOutput> {
 /// Only final structured output may contain a replacement; streamed partials are display-only.
 /// Batch native token deltas before emitting; MAX_EVENTS is a retained-session storage guard.
 pub trait WritingAgent: Send + Sync {
+    /// A returned STOP_UNCONFIRMED error requires the caller to retain its write fence.
+    /// Every other result from a supported workspace runner confirms native writer exit.
+    fn run_workspace(
+        &self,
+        _input: WorkspaceAgentInput,
+        _cancelled: Arc<AtomicBool>,
+        _emit: &mut dyn FnMut(AgentDelta) -> Result<()>,
+    ) -> Result<AgentOutput> {
+        Err("AGENT_WORKSPACE_UNAVAILABLE")
+    }
     /// Read cached availability only. Discovery and authentication I/O happen outside this call.
     fn check(&self, engine: &str, model: &str) -> Result<()>;
     fn catalog(&self) -> Result<Vec<AgentEngine>> {
